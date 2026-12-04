@@ -2,6 +2,8 @@ from telethon import TelegramClient, events
 from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError
 import os
 import asyncio
+import datetime
+import logging
 from dotenv import load_dotenv
 
 from services.ai_service import extract_tasks
@@ -57,75 +59,119 @@ if target_groups_str:
         except ValueError:
             TARGET_GROUPS.append(item)
 
-async def handle_new_message(event):
-    """Ingestion pipeline for one Telegram message (AD-4)."""
-    chat_id = event.chat_id
-
-    sender = await event.get_sender()
-    sender_name = "Unknown"
-    if sender:
-        # Try First Name -> Username -> Title (if channel)
-        sender_name = getattr(sender, 'first_name', None)
-        if not sender_name:
-            sender_name = getattr(sender, 'username', None)
-        if not sender_name:
-            sender_name = getattr(sender, 'title', 'Unknown')
-    
-    text = event.message.message
-    
-    # DEBUG: Print everything so user can find the ID
-    print(f"DEBUG: Msg from {sender_name} | Chat ID: {chat_id} | Username: {getattr(await event.get_chat(), 'username', 'N/A')}")
-
-    # Helper to get username if it's a channel/group with username
-    chat = await event.get_chat()
-    chat_username = getattr(chat, 'username', '')
-    chat_title = getattr(chat, 'title', None)
-    if not chat_title:
-         # Fallback for private chats or where title is missing
-         chat_title = getattr(chat, 'first_name', 'Private Chat')
-
-    print(f"DEBUG: Extracted Chat Title: '{chat_title}' for Chat ID: {chat_id}")
+# Backfill: on each connect, read this many days of history from the chats in
+# scope, so a fresh install and any downtime shorter than this are covered.
+# Messages already in the DB are skipped, so re-runs cost nothing extra.
+DEFAULT_BACKFILL_DAYS = 7
+# Pause after each newly ingested history message, to stay under the Gemini
+# rate limit while a backfill works through many messages.
+BACKFILL_PAUSE_SECONDS = 4.0
 
 
-    
-    # Filter Logic
-    is_allowed = False
+def _backfill_days() -> int:
+    raw = os.getenv("TELEGRAM_BACKFILL_DAYS", "").strip()
+    if not raw:
+        return DEFAULT_BACKFILL_DAYS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logging.warning(f"Ignoring TELEGRAM_BACKFILL_DAYS={raw!r}: not a whole number.")
+        return DEFAULT_BACKFILL_DAYS
+
+
+def _is_target(chat_id, chat_username) -> bool:
     if not TARGET_GROUPS:
-         is_allowed = True
-    else:
-        if chat_id in TARGET_GROUPS:
-            is_allowed = True
-        elif chat_username and chat_username in TARGET_GROUPS:
-             is_allowed = True
-    
-    if not is_allowed:
-        print(f"-> Skipped (Not in TARGET_GROUPS)")
-        return
+        return True
+    return chat_id in TARGET_GROUPS or bool(chat_username and chat_username in TARGET_GROUPS)
 
-    # SAVE MESSAGE TO DB
-    db_message = save_message_to_db(event.id, chat_id, text, sender_name, chat_title)
-    
-    # CHECK IF REPLY
-    if event.is_reply:
-        reply_obj = await event.get_reply_message()
-        if reply_obj:
-             # Check if the original message exists in our DB
-            original_msg = get_message_by_telegram_id(reply_obj.id, chat_id)
-            if original_msg:
-                print(f"-> This is a REPLY to Message ID {original_msg.id}. Saving as comment.")
-                save_comment(original_msg.id, text)
-                return # Stop processing as new task since it's a comment
 
-    # Call AI Service for Task Extraction
-    print(f"-> Processing message content for tasks...")
-    extracted_tasks = await extract_tasks(text)
-    
-    if extracted_tasks and db_message:
-        print(f"Found {len(extracted_tasks)} tasks.")
-        save_tasks(extracted_tasks, db_message.id)
+# One message at a time: live messages and the backfill must not both pass the
+# "already stored?" check for the same message and extract its tasks twice.
+_ingest_lock = asyncio.Lock()
+
+
+async def ingest_message(message) -> bool:
+    """Ingestion pipeline for one Telegram message (AD-4), live or from history.
+
+    Returns True when the message was new and in scope, False when skipped.
+    """
+    chat_id = message.chat_id
+    async with _ingest_lock:
+        if get_message_by_telegram_id(message.id, chat_id):
+            return False
+
+        chat = await message.get_chat()
+        chat_username = getattr(chat, 'username', None)
+        if not _is_target(chat_id, chat_username):
+            return False
+        chat_title = getattr(chat, 'title', None) or getattr(chat, 'first_name', None) or 'Private Chat'
+
+        sender = await message.get_sender()
+        sender_name = "Unknown"
+        if sender:
+            # First name -> username -> title (channels)
+            sender_name = (getattr(sender, 'first_name', None)
+                           or getattr(sender, 'username', None)
+                           or getattr(sender, 'title', None)
+                           or "Unknown")
+
+        text = message.message or ""
+        logging.info(f"Telegram message {message.id} from {sender_name} in '{chat_title}' ({chat_id})")
+
+        db_message = save_message_to_db(message.id, chat_id, text, sender_name, chat_title)
+
+        # A reply to a stored message becomes a comment on it, not a new task.
+        if message.is_reply:
+            reply_obj = await message.get_reply_message()
+            if reply_obj:
+                original_msg = get_message_by_telegram_id(reply_obj.id, chat_id)
+                if original_msg:
+                    save_comment(original_msg.id, text)
+                    return True
+
+        extracted_tasks = await extract_tasks(text)
+        if extracted_tasks and db_message:
+            logging.info(f"Found {len(extracted_tasks)} tasks in message {message.id}.")
+            save_tasks(extracted_tasks, db_message.id)
+        return True
+
+
+async def handle_new_message(event):
+    await ingest_message(event.message)
+
+
+async def backfill_recent_messages(days=None) -> int:
+    """Ingest the last `days` days of history from the chats in scope, oldest first.
+
+    Oldest first, so a reply finds the message it answers already stored.
+    Returns the number of messages newly ingested.
+    """
+    days = _backfill_days() if days is None else days
+    if days <= 0 or client is None:
+        return 0
+    since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    if not TARGET_GROUPS:
+        logging.warning("TARGET_GROUPS is empty: the backfill reads every chat, private ones included.")
+
+    ingested = 0
+    async for dialog in client.iter_dialogs():
+        if dialog.date is None or dialog.date < since:
+            continue
+        if not _is_target(dialog.id, getattr(dialog.entity, 'username', None)):
+            continue
+        async for message in client.iter_messages(dialog.entity, offset_date=since, reverse=True):
+            if getattr(message, 'action', None) is not None:  # joins, pins, title changes
+                continue
+            if await ingest_message(message):
+                ingested += 1
+                await asyncio.sleep(BACKFILL_PAUSE_SECONDS)
+    logging.info(f"Telegram backfill done: {ingested} new messages from the last {days} days.")
+    return ingested
 
 
 _handler_registered = False
+_backfill_task = None
+
 
 def _register_handler():
     """Attach the message handler once, after the client is authorized."""
@@ -134,6 +180,22 @@ def _register_handler():
         return
     client.add_event_handler(handle_new_message, events.NewMessage)
     _handler_registered = True
+
+
+async def _run_backfill():
+    try:
+        await backfill_recent_messages()
+    except Exception as e:
+        logging.error(f"Telegram backfill failed: {e}")
+
+
+def _on_connected():
+    """Start listening, then read recent history once per process in the background."""
+    global _backfill_task
+    _register_handler()
+    if _backfill_task is None and _backfill_days() > 0:
+        _backfill_task = asyncio.create_task(_run_backfill())
+
 
 async def start_telegram_listener():
     """
@@ -151,7 +213,7 @@ async def start_telegram_listener():
         return
 
     if await init_telegram_connection():
-        _register_handler()
+        _on_connected()
         print("Telegram Client Started!")
     elif telegram_state["status"] == "CODE_REQUIRED":
         print("Telegram login code sent. Enter it on the dashboard to start listening.")
@@ -251,7 +313,7 @@ async def submit_verification_code(code: str):
     if not telegram_state["phone_code_hash"]:
         await init_telegram_connection()
         if telegram_state["status"] == "CONNECTED":
-            _register_handler()
+            _on_connected()
             return {"status": "success", "message": "Telegram connected successfully"}
         return {"status": "error", "message": telegram_state["error"] or "A new code was sent to Telegram. Enter that code."}
 
@@ -266,7 +328,7 @@ async def submit_verification_code(code: str):
         telegram_state["status"] = "CONNECTED"
         telegram_state["error"] = None
         telegram_state["phone_code_hash"] = None
-        _register_handler()
+        _on_connected()
         print("Telegram Client Started!")
 
         return {"status": "success", "message": "Telegram connected successfully"}

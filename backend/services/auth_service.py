@@ -17,6 +17,17 @@ _jwks_cache: Dict[str, Any] = {
     "keys": {},
     "expires_at": 0.0,
 }
+# Tolerates a home PC clock slightly off from Cloudflare's (iat/nbf/exp checks).
+CLOCK_SKEW_LEEWAY_SECONDS = 60
+# An unknown `kid` may force a fresh key download (Access rotated its keys), but
+# at most once per this many seconds, so bad tokens cannot pin worker threads on
+# repeated blocking fetches.
+FORCED_REFRESH_INTERVAL_SECONDS = 60
+_last_forced_refresh: Dict[str, Optional[float]] = {"at": None}
+
+
+class _KeyFetchError(Exception):
+    """The team's Access keys could not be fetched or read."""
 
 
 def is_local_env() -> bool:
@@ -45,7 +56,8 @@ def _normalize_team_host(raw_domain: str) -> str:
         host = host[len("https://"):]
     elif host.startswith("http://"):
         host = host[len("http://"):]
-    return host.split("/")[0]
+    # Cloudflare's `iss` is lowercase; the issuer check is an exact string compare.
+    return host.split("/")[0].lower()
 
 
 def _fetch_cf_public_keys(certs_url: str, force_refresh: bool = False) -> Dict[str, Any]:
@@ -58,14 +70,17 @@ def _fetch_cf_public_keys(certs_url: str, force_refresh: bool = False) -> Dict[s
     ):
         return _jwks_cache["keys"]
 
-    resp = httpx.get(certs_url, timeout=5.0)
-    resp.raise_for_status()
-    payload = resp.json()
-    keys_by_kid: Dict[str, Any] = {}
-    for jwk in payload.get("keys", []):
-        kid = jwk.get("kid")
-        if kid:
-            keys_by_kid[kid] = RSAAlgorithm.from_jwk(jwk)
+    try:
+        resp = httpx.get(certs_url, timeout=5.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        keys_by_kid: Dict[str, Any] = {}
+        for jwk in payload.get("keys", []):
+            kid = jwk.get("kid")
+            if kid:
+                keys_by_kid[kid] = RSAAlgorithm.from_jwk(jwk)
+    except Exception as e:  # network, HTTP status, bad JSON, bad key: fail closed
+        raise _KeyFetchError(e) from e
 
     _jwks_cache["url"] = certs_url
     _jwks_cache["keys"] = keys_by_kid
@@ -73,12 +88,22 @@ def _fetch_cf_public_keys(certs_url: str, force_refresh: bool = False) -> Dict[s
     return keys_by_kid
 
 
+def _claim_forced_refresh() -> bool:
+    """True if a forced key refresh may run now; records it if so."""
+    now = time.monotonic()
+    last = _last_forced_refresh["at"]
+    if last is not None and now - last < FORCED_REFRESH_INTERVAL_SECONDS:
+        return False
+    _last_forced_refresh["at"] = now
+    return True
+
+
 def _verify_cloudflare_jwt(token: str) -> Optional[str]:
     """Verify a Cloudflare Access JWT assertion and return the authenticated email."""
     raw_team_domain = os.getenv("CF_ACCESS_TEAM_DOMAIN", "").strip()
     cf_aud = os.getenv("CF_ACCESS_AUD", "").strip()
     if not raw_team_domain or not cf_aud:
-        logging.warning("Cloudflare Access JWT received but CF_ACCESS_TEAM_DOMAIN or CF_ACCESS_AUD is unset.")
+        logging.error("Cloudflare Access JWT received but CF_ACCESS_TEAM_DOMAIN or CF_ACCESS_AUD is unset.")
         return None
 
     team_host = _normalize_team_host(raw_team_domain)
@@ -94,7 +119,7 @@ def _verify_cloudflare_jwt(token: str) -> Optional[str]:
 
         keys = _fetch_cf_public_keys(certs_url)
         public_key = keys.get(kid)
-        if public_key is None:
+        if public_key is None and _claim_forced_refresh():
             keys = _fetch_cf_public_keys(certs_url, force_refresh=True)
             public_key = keys.get(kid)
         if public_key is None:
@@ -108,12 +133,16 @@ def _verify_cloudflare_jwt(token: str) -> Optional[str]:
             audience=cf_aud,
             issuer=expected_issuer,
             options={"require": ["exp", "iss", "aud"]},
+            leeway=CLOCK_SKEW_LEEWAY_SECONDS,
         )
         email = claims.get("email")
         if not email or not isinstance(email, str):
             logging.warning("Cloudflare Access JWT has no valid email claim.")
             return None
         return email.strip()
+    except _KeyFetchError as e:
+        logging.error(f"Cloudflare Access key fetch failed: {e.__cause__ or e}")
+        return None
     except jwt.PyJWTError as e:
         logging.warning(f"Cloudflare Access JWT verification failed: {e}")
         return None
@@ -138,10 +167,11 @@ def validate_user(req: Request):
     if cf_jwt:
         email = _verify_cloudflare_jwt(cf_jwt)
 
-    # LOCAL DEV ONLY: impersonation header, honored only when ENV=local (AD-6).
+    # LOCAL DEV ONLY: impersonation header, honored only when ENV=local (AD-6)
+    # and only with no Access token: a token, valid or not, always decides.
     # Anywhere else it would let any caller pose as any whitelisted user.
     dev_user = _get_header(req, "X-Dev-User")
-    if not email and dev_user:
+    if not cf_jwt and dev_user:
         if is_local_env():
             email = dev_user.strip()
         else:

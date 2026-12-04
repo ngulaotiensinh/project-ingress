@@ -1,2 +1,32 @@
 # Stories of epic-personal-access-and-hosting, one [[entry]] per story, in build order.
-# None yet: the epic is unrefined.
+# Both stories form one code lane (backend/routers/auth.py, frontend/src/api/auth.js, backend/main.py); story 2 deploys, so it waits on story 1.
+
+[[entry]]
+id = 1
+type = "story"
+title = "Only a verified Cloudflare Access identity gets in"
+description = "The backend admits a request only with a valid Cloudflare Access token for a whitelisted email, the owner is seeded as ADMIN on an empty database, and logout ends the Access session. It also sets up the one-command backend test suite that story 2 reuses."
+verify = "Run the backend tests with one command: a forged X-MS-CLIENT-PRINCIPAL-NAME header, an expired token and a wrong-audience token each get 401, and a valid token for the owner gets the owner's role."
+covers = ["E04-REQ-01", "E04-REQ-02", "E04-REQ-03", "E04-REQ-04", "E04-REQ-05", "E04-REQ-06", "E04-REQ-07", "E04-REQ-08", "E04-REQ-09", "E04-REQ-22"]
+context = ["_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md", "_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md"]
+references = ["architecture — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md (AD-6, Stack: JWT verification)", "companion — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md, section Risks and decisions (1)"]
+after = []
+hitl = false
+risk = "high"
+refine = true
+
+[[entry]]
+id = 2
+type = "story"
+title = "The app runs on the home PC behind Cloudflare"
+description = "The app, PostgreSQL and cloudflared run in one Docker Compose project on the home PC that starts on boot, keeps its state on volumes, and is reachable only through Cloudflare, with Azure leftovers gone; it deploys story 1's identity check and extends its test suite. The owner sets up the Cloudflare tunnel and Access policy, checks the router, rotates the old secrets, and runs the PC off/on check."
+verify = "The owner opens the Cloudflare hostname, passes Access, and the dashboard opens; after a PC restart it opens again with the Telegram session file and tasks kept; with the PC off, the hostname shows a Cloudflare error page."
+covers = ["E04-REQ-10", "E04-REQ-11", "E04-REQ-12", "E04-REQ-13", "E04-REQ-14", "E04-REQ-15", "E04-REQ-16", "E04-REQ-17", "E04-REQ-18", "E04-REQ-19", "E04-REQ-20", "E04-REQ-21"]
+okrs = ["OKR-4"]
+invariants = ["INV-1"]
+context = ["_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md", "_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md"]
+references = ["architecture — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md (AD-2, AD-3, AD-7, AD-13, Structural Seed, Stack)", "companion — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md, section Risks and decisions (2, 3, 7)"]
+after = [1]
+hitl = true
+risk = "high"
+refine = true

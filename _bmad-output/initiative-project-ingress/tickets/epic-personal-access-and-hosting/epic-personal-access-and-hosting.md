@@ -26,7 +26,7 @@ The owner reaches the dashboard only through Cloudflare Access, and nobody witho
 
 | ID | Measure | Baseline | Passable | Good | Excellent | How Measured | Owning Stories |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| OKR-4 | Outage shown: time from listener stop or session death to a red banner on the dashboard | Never shown | 15 min | 5 min | 1 min | Banner timestamp against the last listener heartbeat, read on each outage | — |
+| OKR-4 | Outage shown: time from listener stop or session death to a red banner on the dashboard | Never shown | 15 min | 5 min | 1 min | Banner timestamp against the last listener heartbeat, read on each outage | 2 |
 
 ## Invariants
 
@@ -64,6 +64,13 @@ Self-hosting (CAP-8, AD-2, AD-3, AD-7, AD-13):
 - **E04-REQ-21 (OKR-4) — PC off shows:** IF the app is unreachable, THEN the Cloudflare hostname shall show an error page, never a cached dashboard.
 - **E04-REQ-22 — Tests run alone:** The repo shall run the backend's automated tests with one command, without Telegram, OpenAI or Cloudflare.
 
+## Story Coverage Matrix
+
+| Story | Chunky Vertical Slice | Requirements Covered | Binding Invariants | OKRs Moved |
+| --- | --- | --- | --- | --- |
+| **1** | Only a verified Cloudflare Access identity gets in | E04-REQ-01..09, E04-REQ-22 | — | — |
+| **2** | The app runs on the home PC behind Cloudflare | E04-REQ-10..21 | INV-1 | OKR-4 |
+
 ## Done when
 
 - A request with a forged `X-MS-CLIENT-PRINCIPAL-NAME` header and no Access token gets 401, and so does one with an expired or wrong-audience token (E04-REQ-01..07).
@@ -95,6 +102,8 @@ Self-hosting (CAP-8, AD-2, AD-3, AD-7, AD-13):
 - Saved from the PRD: the owner chose Cloudflare over Tailscale and over a login built into the app.
 - Decision (2026-12-04): no epic PRD; the parent PRD, the spine and saved notes settle E04 at personal stakes.
 - Decision (2026-12-04): no UX or architecture companion offered; personal stakes, and the spine fixes E04's contracts.
+- Decision (2026-12-04): two stories, access first then hosting (`after = [1]`); story 2 is the first deploy and must not precede the identity fix; image, compose and migrations stay in one story because only one deploy proves them.
+- Decision (2026-12-04): the app starts with an empty PostgreSQL; no Supabase data moves (story 2).
 - Assumption: Alembic is the migration tool (spine Deferred names it); E04 adds it.
 - Assumption: pytest is the test runner; the ad-hoc scripts in `test_scripts/` and `test_extraction.py` are replaced or kept as manual checks.
 - Assumption: the owner email for E04-REQ-08 comes from an env setting such as `OWNER_EMAIL`.

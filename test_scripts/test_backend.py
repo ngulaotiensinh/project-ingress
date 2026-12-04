@@ -81,6 +81,15 @@ try:
     else:
         print(f"  ⚠️  No header -> Unexpectedly returned: {user}")
     
+    # X-Dev-User must be ignored unless ENV=local
+    saved_env = os.environ.get("ENV")
+    os.environ["ENV"] = "production"
+    if users and validate_user(MockRequest({"X-Dev-User": users[0][0]})) is None:
+        print("  ✅ X-Dev-User ignored when ENV != local")
+    elif users:
+        print("  ❌ X-Dev-User accepted outside ENV=local (auth bypass)")
+    os.environ["ENV"] = "local"
+
     # Test with X-Dev-User (pick first user from DB if available)
     if users:
         test_email = users[0][0]
@@ -100,7 +109,12 @@ try:
         print("  ✅ Fake user -> Correctly returned None")
     else:
         print(f"  ⚠️  Fake user -> Unexpectedly returned: {user}")
-        
+
+    if saved_env is None:
+        os.environ.pop("ENV", None)
+    else:
+        os.environ["ENV"] = saved_env
+
 except Exception as e:
     print(f"  ❌ Auth service test FAILED: {e}")
     import traceback
@@ -139,6 +153,6 @@ Next Steps:
 2. If no users found, add a user to the 'users' table:
    INSERT INTO users (email, role, full_name) VALUES ('your@email.com', 'ADMIN', 'Your Name');
 
-3. To test API endpoints with auth, run the server and use:
+3. To test API endpoints with auth, set ENV=local in .env, run the server and use:
    curl -H "X-Dev-User: your@email.com" http://localhost:8000/api/tasks
 """)

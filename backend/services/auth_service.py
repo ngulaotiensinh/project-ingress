@@ -1,10 +1,16 @@
 import base64
 import json
 import logging
+import os
 from fastapi import Request, HTTPException
 from sqlalchemy import text
 
 from shared.db_utils import get_db_session
+
+
+def is_local_env() -> bool:
+    """True only when ENV is explicitly set to 'local'. Unset means not local."""
+    return os.getenv("ENV", "").strip().lower() == "local"
 
 def validate_user(req: Request):
     """
@@ -25,10 +31,15 @@ def validate_user(req: Request):
             except Exception as e:
                 logging.error(f"Failed to decode x-ms-client-principal: {e}")
     
-    # FOR LOCAL DEV ONLY: Allow impersonation header
-    if not email and req.headers.get("X-Dev-User"):
-        email = req.headers.get("X-Dev-User")
-        
+    # LOCAL DEV ONLY: impersonation header, honored only when ENV=local (AD-6).
+    # Anywhere else it would let any caller pose as any whitelisted user.
+    dev_user = req.headers.get("X-Dev-User")
+    if not email and dev_user:
+        if is_local_env():
+            email = dev_user
+        else:
+            logging.warning("Ignored X-Dev-User header: ENV is not 'local'.")
+
     if not email:
         logging.warning("No auth header found.")
         return None

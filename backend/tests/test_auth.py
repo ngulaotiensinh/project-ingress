@@ -1,8 +1,11 @@
 """Cloudflare Access identity on every /api route (E04-REQ-01..07)."""
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import re
+import time
 from urllib.error import URLError
 
 import jwt
@@ -12,7 +15,20 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 import main
-from conftest import OWNER_EMAIL, auth_headers, make_token, other_key
+from conftest import (
+    _ACCESS_KEY,
+    ACCESS_JWKS,
+    AUDIENCE,
+    OWNER_EMAIL,
+    TEAM_DOMAIN,
+    TEST_KID,
+    _jwks_for,
+    auth_headers,
+    make_token,
+    other_key,
+)
+from cryptography.hazmat.primitives import serialization
+from services import auth_service
 from services.auth_service import require_user
 
 AUTH_LOGGER = "services.auth_service"
@@ -188,6 +204,63 @@ def test_keys_are_fetched_from_the_team_certs_url(client, access_keys):
     assert access_keys == ["https://test-team.cloudflareaccess.com/cdn-cgi/access/certs"]
 
 
+# --- Key rotation and the forced-refresh cap -----------------------------------------
+
+
+def _serve_jwks(monkeypatch, *key_sets):
+    """fetch_data returns each key set in turn (the last one repeats); returns the call log."""
+    calls = []
+
+    def fetch(self):
+        data = key_sets[min(len(calls), len(key_sets) - 1)]
+        calls.append(self.uri)
+        if self.jwk_set_cache is not None:
+            self.jwk_set_cache.put(data)
+        return data
+
+    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", fetch)
+    return calls
+
+
+def test_rotated_key_is_picked_up_by_one_refresh(client, monkeypatch):
+    rotated = _jwks_for(other_key(), "rotated-key")
+    calls = _serve_jwks(monkeypatch, ACCESS_JWKS, rotated)
+    token = make_token(key=other_key(), kid="rotated-key")
+
+    resp = client.get("/api/auth/me", headers=auth_headers(token))
+
+    assert resp.status_code == 200
+    assert resp.json()["user"]["email"] == OWNER_EMAIL
+    assert len(calls) == 2  # cached set missed the kid, one forced refresh found it
+
+
+def test_forced_refresh_is_capped_for_a_burst_of_unknown_kids(client, monkeypatch, caplog):
+    calls = _serve_jwks(monkeypatch, ACCESS_JWKS)
+    caplog.set_level(logging.WARNING, logger=AUTH_LOGGER)
+
+    for _ in range(5):
+        token = make_token(key=other_key(), kid="attacker-key")
+        assert client.get("/api/auth/me", headers=auth_headers(token)).status_code == 401
+
+    assert len(calls) == 2  # first fill of the cache plus one forced refresh, not one per request
+    assert not records(caplog, logging.ERROR)
+
+
+def test_forced_refresh_is_allowed_again_after_the_interval(client, monkeypatch):
+    rotated = _jwks_for(other_key(), "rotated-key")
+    calls = _serve_jwks(monkeypatch, ACCESS_JWKS, ACCESS_JWKS, rotated)
+    clock = [1000.0]
+    monkeypatch.setattr(auth_service.time, "monotonic", lambda: clock[0])
+    token = make_token(key=other_key(), kid="rotated-key")
+
+    assert client.get("/api/auth/me", headers=auth_headers(token)).status_code == 401
+    assert len(calls) == 2
+
+    clock[0] += auth_service.FORCED_REFRESH_INTERVAL_SECONDS
+    assert client.get("/api/auth/me", headers=auth_headers(token)).status_code == 200
+    assert len(calls) == 3
+
+
 @pytest.mark.parametrize("missing", ["CF_ACCESS_TEAM_DOMAIN", "CF_ACCESS_AUD"])
 def test_missing_access_config_is_401_with_error_log(client, caplog, monkeypatch, missing):
     monkeypatch.delenv(missing)
@@ -298,6 +371,49 @@ def test_dev_header_does_not_override_a_bad_token_in_local(client, monkeypatch):
     monkeypatch.setenv("ENV", "local")
     headers = {"X-Dev-User": OWNER_EMAIL, **auth_headers("not-a-jwt")}
     assert client.get("/api/auth/me", headers=headers).status_code == 401
+
+
+def test_valid_token_wins_over_dev_header_in_local(client, monkeypatch):
+    monkeypatch.setenv("ENV", "local")
+    headers = {"X-Dev-User": OWNER_EMAIL, **auth_headers(make_token(MEMBER_EMAIL))}
+    resp = client.get("/api/auth/me", headers=headers)
+    assert resp.status_code == 200
+    assert resp.json()["user"]["email"] == MEMBER_EMAIL
+    assert resp.json()["user"]["role"] == "USER"
+
+
+# --- Algorithm confusion and claim shape ----------------------------------------------------
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def test_hs256_signed_with_the_access_public_key_is_rejected(client):
+    """Classic key confusion: HMAC-sign with the RSA public key's PEM as the secret."""
+    public_pem = _ACCESS_KEY.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT", "kid": TEST_KID}
+    claims = {
+        "aud": [AUDIENCE],
+        "email": OWNER_EMAIL,
+        "iss": f"https://{TEAM_DOMAIN}",
+        "iat": now,
+        "exp": now + 300,
+    }
+    signing_input = f"{_b64url(json.dumps(header).encode())}.{_b64url(json.dumps(claims).encode())}"
+    signature = hmac.new(public_pem, signing_input.encode(), hashlib.sha256).digest()
+    token = f"{signing_input}.{_b64url(signature)}"
+
+    assert client.get("/api/auth/me", headers=auth_headers(token)).status_code == 401
+
+
+@pytest.mark.parametrize("email", [[OWNER_EMAIL], 42, {"address": OWNER_EMAIL}, ""], ids=["list", "int", "dict", "empty"])
+def test_non_string_or_empty_email_claim_is_rejected(client, email):
+    resp = client.get("/api/auth/me", headers=auth_headers(make_token(email)))
+    assert resp.status_code == 401
 
 
 # --- Memoization: one key/DB lookup per request -------------------------------------------

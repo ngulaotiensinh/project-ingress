@@ -1,7 +1,6 @@
 from fastapi import FastAPI, APIRouter, Depends
 from fastapi.middleware.cors import CORSMiddleware
 import asyncio
-import logging
 import os
 import sys
 
@@ -52,11 +51,9 @@ async def startup_event():
     except Exception as e:
         print(f"DB Init failed: {e}")
 
-    # First start on an empty users table: OWNER_EMAIL becomes ADMIN
-    try:
-        seed_owner()
-    except Exception as e:
-        logging.error(f"Owner seeding failed: {e}")
+    # First start on an empty users table: OWNER_EMAIL becomes ADMIN.
+    # seed_owner logs and swallows its own errors.
+    seed_owner()
 
     # Start Telegram Listener in background (only if not in Azure Functions)
     # Azure Functions are stateless, so Telegram listener won't persist

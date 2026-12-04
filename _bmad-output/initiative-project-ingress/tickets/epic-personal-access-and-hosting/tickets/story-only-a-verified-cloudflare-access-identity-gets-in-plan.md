@@ -97,8 +97,9 @@ context:
 ## Design Notes
 
 - Gate at the router, not per endpoint: the high-risk review asks that every route goes through the check; a router dependency makes that structural. Endpoints keep their own `validate_user` calls for the user dict and 403s; memoizing on `request.state` stops a second key/DB lookup. The Azure `/auth/login` and `/auth/logout` routes become gated too (dead until story 1.2 deletes them).
-- FastAPI resolves router dependencies before body and query validation errors are raised, so `POST /api/auth/telegram/code` with no token and no body is 401, not 422.
-- Key-fetch failure is a `jwt.PyJWKClientError` from `get_signing_key_from_jwt`: catch it separately, `logging.error` once, return `None`. Missing `CF_ACCESS_TEAM_DOMAIN` or `CF_ACCESS_AUD` outside local: log error, 401.
+- FastAPI resolves router dependencies before query validation, so `POST /api/auth/telegram/code` with no token and no body is 401, not 422. A malformed JSON body is parsed before dependencies run, so it gets 422 without a token (accepted in review).
+- Keys come from `PyJWKClient.get_signing_keys()` matched on the token's `kid` (not `get_signing_key_from_jwt`, which reports "unknown kid" and "keys unreachable" the same way). Any failure fetching or reading the key set is a key-fetch failure: `logging.error` once, return `None`. An unknown `kid` forces one refresh, at most once per 60 s per certs URL; otherwise it is a bad token (warning). Missing `CF_ACCESS_TEAM_DOMAIN` or `CF_ACCESS_AUD` outside local: log error, 401.
+- PyJWT is pinned at 2.15.1 because a failed fetch must not wipe the cached key set (2.10.1 did); `cryptography` is pinned with it.
 - Tests patch `PyJWKClient.fetch_data` to return a JWKS built from the test public key (or raise `PyJWKClientError` / `URLError`), so no network is touched.
 - Frontend "local" is the Vite dev server (`import.meta.env.DEV`); the built dashboard is what Cloudflare serves.
 
@@ -107,7 +108,45 @@ context:
 **Commands:**
 - `uv run --python 3.11 --with-requirements backend/requirements-dev.txt pytest backend/tests` -- expected: all pass, no network calls.
 - `cd frontend && npm run build` -- expected: build succeeds.
+- `cd frontend && npm test` -- expected: both logout tests pass (E04-REQ-09).
 
 **Manual checks (if no CLI):**
 - E04-REQ-09: in the built dashboard, logout sends the browser to `/cdn-cgi/access/logout`; with `npm run dev` it reloads to the landing page.
 - High-risk extra: list `app.routes` and confirm each `/api` route except `/api/health` carries the `require_user` dependency.
+
+## Code Review
+
+### 2026-12-04
+
+**Code review complete.** 2 `decision-needed` (resolved to patches: 1a, 2a), 10 `patch`, 1 `defer`, 17 rejected. Lenses: blind-hunter, edge-case-hunter, verification-gap, intent-alignment.
+
+- [x] [Review][Patch] Cap forced key refresh on an unknown kid to one per 60 s, otherwise treat the token as bad (decision: option a) [backend/services/auth_service.py:_signing_key_for]
+- [x] [Review][Patch] Add vitest to frontend with src/api/auth.test.js covering both logout branches and an npm test script (decision: option a) [frontend/src/api/auth.js:75]
+- [x] [Review][Patch] PyJWT 2.10.1 drops cached Access keys when a refresh fetch fails; pin PyJWT[crypto]==2.15.1 [backend/requirements.txt:12]
+- [x] [Review][Patch] Key-rotation path (refresh finds the new kid) untested [backend/tests/test_auth.py]
+- [x] [Review][Patch] One-command test run documented only in the plan; add backend/README.md [backend/README.md]
+- [x] [Review][Patch] Missing security regression tests: RSA-PEM HS256 key confusion, token beats X-Dev-User in local, non-string email [backend/tests/test_auth.py]
+- [x] [Review][Patch] Test harness leaks a temp dir per run [backend/tests/conftest.py:17]
+- [x] [Review][Patch] conftest leaves FRONTEND_URL / ALLOWED_ORIGINS to the repo .env [backend/tests/conftest.py:23]
+- [x] [Review][Patch] cryptography unpinned; pin cryptography==51.0.1 [backend/requirements.txt:12]
+- [x] [Review][Patch] Stale "Azure Easy Auth" docstrings [backend/routers/auth.py:1]
+- [x] [Review][Patch] Redundant try/except around seed_owner() [backend/main.py:55]
+- [x] [Review][Patch] Plan Design Notes contradict the code (key lookup, 422 before auth) [plan Design Notes]
+- [x] [Review][Defer] Built dashboard shows the dev-user prompt on 401 [frontend/src/components/LandingPage.jsx:9] — deferred: pre-existing; owned by story 1.2's Azure login removal (E04-REQ-20).
+
+**Rejected**
+- No negative caching while certs are down (low): certs down means Access/tunnel is down too; fix adds failure-cache state.
+- seed_owner race across workers (false): one uvicorn worker by default and by E04-REQ-14.
+- init_db failure hidden by seeding error (false): both messages are emitted.
+- Frozen matrix "401 before body validation" (rejected): fix edits the intent section.
+- High-risk change got a light review (false): this multi-lens review is that review.
+- Service tokens rejected without a stated decision (false): required by E04-REQ-05.
+- Logout keyed on Vite DEV, not backend ENV (low): approved plan decision; worked around; fix adds API surface.
+- Future-route test uses a copy app (false): router dependencies copy onto routes at include time.
+- Failed refresh after unknown kid logged as key-fetch error (false, three reports): the fetch did fail; E04-REQ-03 asks for the error log.
+- ADMIN-keeps-USER-access tested only on GET (low): write routes share the same dependency.
+- test_scripts/test_backend.py lacks .state (low): manual script, already broken on imports, pre-existing.
+- OWNER_EMAIL typo blocks later seeding (low): required "non-empty table unchanged" behaviour; rare.
+- Non-ASCII email lower() mismatch on SQLite (low): production is PostgreSQL; rare.
+- Removed Azure logout branch (false): the Azure deployment already 401s everything by design.
+- Unknown /api paths 404/405/422 before auth (low): reveals only route shape behind Access; fix needs middleware.

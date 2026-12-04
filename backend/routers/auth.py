@@ -1,7 +1,8 @@
 """
-Auth Router using Azure Easy Auth
-When deployed to Azure App Service/Functions with Easy Auth enabled,
-Azure automatically injects authentication headers into requests.
+Auth router. Identity comes from the verified Cloudflare Access token
+(services.auth_service, AD-6); every route here also sits behind the /api
+router's require_user dependency. The /login and /logout Azure redirects are
+leftovers that story 1.2 removes.
 """
 import os
 from fastapi import APIRouter, Request, Depends, HTTPException
@@ -38,7 +39,7 @@ async def login_redirect():
 
 @router.get("/me")
 async def get_current_user(request: Request, db: Session = Depends(get_db)):
-    """Returns current user info based on Azure Easy Auth headers."""
+    """Returns the current user from the verified Cloudflare Access identity."""
     user = validate_user(request)
     
     if not user:

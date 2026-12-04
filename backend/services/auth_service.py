@@ -13,6 +13,7 @@ with no token and `ENV=local`.
 import logging
 import os
 import threading
+import time
 from typing import Optional
 
 import jwt
@@ -32,9 +33,15 @@ REQUIRED_CLAIMS = ["exp", "aud", "iss", "email"]
 JWKS_FETCH_TIMEOUT_SECONDS = 10
 # Tolerates a home PC clock slightly off from Cloudflare's (iat/nbf/exp checks).
 CLOCK_SKEW_LEEWAY_SECONDS = 60
+# An unknown `kid` may force a fresh key download (Access rotated its keys), but
+# at most once per this many seconds per certs URL, so bad tokens cannot pin
+# worker threads on repeated blocking fetches.
+FORCED_REFRESH_INTERVAL_SECONDS = 60
 
 # One cached JWKS client per certs URL; PyJWKClient caches the key set itself.
 _jwks_clients: dict = {}
+# Monotonic time of the last forced refresh, per certs URL.
+_last_forced_refresh: dict = {}
 _jwks_lock = threading.Lock()
 
 
@@ -82,11 +89,30 @@ def _signing_key_for(client: jwt.PyJWKClient, token: str):
     kid = jwt.get_unverified_header(token).get("kid")
     if not kid:
         raise jwt.InvalidTokenError("token header has no 'kid'")
-    for refresh in (False, True):  # refresh once in case Access rotated its keys
-        for key in _signing_keys(client, refresh=refresh):
-            if key.key_id == kid:
-                return key
+    for key in _signing_keys(client):
+        if key.key_id == kid:
+            return key
+    # Unknown kid: Access may have rotated its keys. Refresh once, but no more
+    # often than FORCED_REFRESH_INTERVAL_SECONDS per certs URL.
+    if not _claim_forced_refresh(client.uri):
+        raise jwt.InvalidTokenError(
+            f"no Access signing key matches kid {kid!r} (key refresh throttled)"
+        )
+    for key in _signing_keys(client, refresh=True):
+        if key.key_id == kid:
+            return key
     raise jwt.InvalidTokenError(f"no Access signing key matches kid {kid!r}")
+
+
+def _claim_forced_refresh(url: str) -> bool:
+    """True if a forced refresh of `url` may run now; records it if so."""
+    now = time.monotonic()
+    with _jwks_lock:
+        last = _last_forced_refresh.get(url)
+        if last is not None and now - last < FORCED_REFRESH_INTERVAL_SECONDS:
+            return False
+        _last_forced_refresh[url] = now
+        return True
 
 
 def _verify_access_token(token: str) -> Optional[str]:

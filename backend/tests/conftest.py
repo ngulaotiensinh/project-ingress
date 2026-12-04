@@ -3,16 +3,19 @@ Offline test harness for the backend.
 
 Every env var the app reads is set here, before any app module is imported:
 `load_dotenv()` never overrides a set variable, so the repo's real `.env`
-(with a live DB_URL) is never used. The Cloudflare key fetch is patched, the
+(with a live DB_URL) is never used. The temp database folder is removed at exit. The Cloudflare key fetch is patched, the
 Telegram listener is stubbed, and outbound sockets are refused.
 """
+import atexit
 import os
+import shutil
 import socket
 import tempfile
 import time
 import uuid
 
 _TMP_DIR = tempfile.mkdtemp(prefix="ingress-tests-")
+atexit.register(shutil.rmtree, _TMP_DIR, ignore_errors=True)
 
 TEAM_DOMAIN = "test-team.cloudflareaccess.com"
 AUDIENCE = "test-aud-tag"
@@ -30,6 +33,8 @@ os.environ.update(
         "CF_ACCESS_TEAM_DOMAIN": TEAM_DOMAIN,
         "CF_ACCESS_AUD": AUDIENCE,
         "OWNER_EMAIL": OWNER_EMAIL,
+        "FRONTEND_URL": "http://localhost:5173",
+        "ALLOWED_ORIGINS": "http://localhost:5173",
     }
 )
 os.environ.pop("FUNCTIONS_WORKER_RUNTIME", None)
@@ -114,17 +119,25 @@ def no_network(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def access_keys(monkeypatch):
-    """Serve the test JWKS instead of fetching Cloudflare's certs; reset client caches."""
+    """Serve the test JWKS instead of fetching Cloudflare's certs; reset client caches.
+
+    Like the real fetch, a successful fake fetch fills the client's key-set cache,
+    so `calls` counts what would have been network fetches.
+    """
     calls = []
 
     def fake_fetch(self):
         calls.append(self.uri)
+        if self.jwk_set_cache is not None:
+            self.jwk_set_cache.put(ACCESS_JWKS)
         return ACCESS_JWKS
 
     monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", fake_fetch)
     auth_service._jwks_clients.clear()
+    auth_service._last_forced_refresh.clear()
     yield calls
     auth_service._jwks_clients.clear()
+    auth_service._last_forced_refresh.clear()
 
 
 @pytest.fixture(autouse=True)

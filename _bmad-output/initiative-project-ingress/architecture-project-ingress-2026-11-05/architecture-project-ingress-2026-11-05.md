@@ -1,5 +1,6 @@
 ---
 name: 'Telegram Task Ingress'
+title: 'Telegram Task Ingress — Architecture Spine'
 type: architecture-spine
 purpose: build-substrate
 altitude: initiative

@@ -3,6 +3,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -46,7 +47,7 @@ def isolated_app(tmp_path, monkeypatch):
     importlib.reload(tasks_router)
     importlib.reload(main_mod)
 
-    auth_service._jwks_cache.update({"url": None, "keys": {}, "expires_at": 0.0})
+    auth_service._jwks_cache.update({"url": None, "keys": {}, "expires_at": 0.0, "failed_url": None, "failed_at": 0.0})
     database.Base.metadata.create_all(bind=db_utils.engine)
 
     return main_mod, database, db_utils, auth_service
@@ -191,7 +192,10 @@ def test_keys_unreachable_returns_401_and_logs_error(isolated_app, monkeypatch, 
             resp = client.get("/api/auth/me", headers={"Cf-Access-Jwt-Assertion": token})
             assert resp.status_code == 401
 
-    assert any("Error verifying Cloudflare Access JWT" in rec.message or "network down" in rec.message for rec in caplog.records)
+    assert any(
+        rec.levelno == logging.ERROR and "key fetch failed" in rec.getMessage() and "network down" in rec.getMessage()
+        for rec in caplog.records
+    )
 
 
 def test_not_whitelisted_email_returns_401(isolated_app, monkeypatch):
@@ -301,10 +305,19 @@ def test_cors_disabled_outside_local(tmp_path, monkeypatch):
     importlib.reload(database)
     importlib.reload(main_mod)
 
+    def cors_headers(resp):
+        return [k for k in resp.headers.keys() if k.lower().startswith("access-control-")]
+
     with TestClient(main_mod.app) as client:
-        resp = client.get("/api/health", headers={"Origin": "https://pj.divm.stream"})
-        assert resp.status_code == 200
-        assert "access-control-allow-origin" not in {k.lower() for k in resp.headers.keys()}
+        # Includes the origins local mode would allow, and a preflight.
+        for origin in ("https://pj.divm.stream", "http://localhost:5173"):
+            resp = client.get("/api/health", headers={"Origin": origin})
+            assert resp.status_code == 200
+            assert cors_headers(resp) == []
+            preflight = client.options(
+                "/api/health", headers={"Origin": origin, "Access-Control-Request-Method": "GET"}
+            )
+            assert cors_headers(preflight) == []
 
 
 def test_alembic_migrations_run_on_empty_db_and_fail_loudly(tmp_path, monkeypatch, caplog):
@@ -331,16 +344,28 @@ def test_alembic_migrations_run_on_empty_db_and_fail_loudly(tmp_path, monkeypatc
 
 
 def test_no_azure_leftovers():
-    for forbidden in ("function_app.py", "host.json", "deploy_code.sh", "deploy_docker.sh"):
-        assert not (BACKEND_DIR / forbidden).exists(), f"Azure leftover remains: {forbidden}"
+    """E04-REQ-20: no Azure file, branch, dependency or login call in tracked code."""
+    import subprocess
 
-    forbidden_tokens = ("FUNCTIONS_WORKER_RUNTIME", "azure-functions", "/.auth/")
-    scan_roots = [BACKEND_DIR, REPO_ROOT / "frontend" / "src"]
-    for root in scan_roots:
-        for file_path in root.rglob("*"):
-            if not file_path.is_file() or "__pycache__" in file_path.parts or file_path.name == "test_e04_auth_and_hosting.py":
-                continue
-            if file_path.suffix in {".py", ".js", ".jsx", ".txt", ".json", ".sh"}:
-                content = file_path.read_text(encoding="utf-8", errors="ignore")
-                for tok in forbidden_tokens:
-                    assert tok not in content, f"Found Azure leftover '{tok}' in {file_path}"
+    try:
+        tracked = subprocess.run(
+            ["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+        ).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("git is not available")
+
+    for forbidden in ("backend/function_app.py", "backend/host.json", "backend/deploy_code.sh", "backend/deploy_docker.sh"):
+        assert forbidden not in tracked, f"Azure leftover remains: {forbidden}"
+
+    # Docs and agent tooling may talk about Azure; app code and config may not.
+    skip_prefixes = ("_bmad", ".agent/", ".agents/", ".claude/", ".github/", ".serena/")
+    this_file = Path(__file__).resolve().relative_to(REPO_ROOT).as_posix()
+    forbidden_tokens = re.compile(r"azure|functions_worker_runtime|/\.auth/", re.IGNORECASE)
+    for rel in tracked:
+        if rel.startswith(skip_prefixes) or rel.endswith(".md") or rel == this_file or rel.endswith("package-lock.json"):
+            continue
+        path = REPO_ROOT / rel
+        if not path.is_file():
+            continue
+        match = forbidden_tokens.search(path.read_text(encoding="utf-8", errors="ignore"))
+        assert not match, f"Found Azure leftover '{match.group(0)}' in {rel}"

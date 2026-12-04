@@ -12,10 +12,19 @@ from sqlalchemy import text
 from shared.db_utils import get_db_session
 
 _JWKS_CACHE_TTL_SECONDS = 3600
+# If a refresh fails after the TTL, keep verifying with the last good keys for
+# this long: Access keeps a rotated-out key valid for a while, and a Cloudflare
+# blip should not lock the owner out.
+_STALE_KEYS_GRACE_SECONDS = 24 * 3600
+# After a failed fetch, wait this long before trying again, so an unreachable
+# certs endpoint does not cost every request a blocking 5 s call.
+_FETCH_RETRY_BACKOFF_SECONDS = 30
 _jwks_cache: Dict[str, Any] = {
     "url": None,
     "keys": {},
     "expires_at": 0.0,
+    "failed_url": None,
+    "failed_at": 0.0,
 }
 # Tolerates a home PC clock slightly off from Cloudflare's (iat/nbf/exp checks).
 CLOCK_SKEW_LEEWAY_SECONDS = 60
@@ -24,6 +33,10 @@ CLOCK_SKEW_LEEWAY_SECONDS = 60
 # repeated blocking fetches.
 FORCED_REFRESH_INTERVAL_SECONDS = 60
 _last_forced_refresh: Dict[str, Optional[float]] = {"at": None}
+# Module-level clocks so tests can move time without patching the time module
+# (which the event loop shares).
+_wall_clock = time.time
+_monotonic = time.monotonic
 
 
 class _KeyFetchError(Exception):
@@ -61,14 +74,16 @@ def _normalize_team_host(raw_domain: str) -> str:
 
 
 def _fetch_cf_public_keys(certs_url: str, force_refresh: bool = False) -> Dict[str, Any]:
-    now = time.time()
-    if (
-        not force_refresh
-        and _jwks_cache["url"] == certs_url
-        and _jwks_cache["keys"]
-        and now < _jwks_cache["expires_at"]
-    ):
-        return _jwks_cache["keys"]
+    now = _wall_clock()
+    cached = _jwks_cache["keys"] if _jwks_cache["url"] == certs_url else {}
+    if not force_refresh and cached and now < _jwks_cache["expires_at"]:
+        return cached
+    stale_ok = bool(cached) and now < _jwks_cache["expires_at"] + _STALE_KEYS_GRACE_SECONDS
+
+    if _jwks_cache["failed_url"] == certs_url and now - _jwks_cache["failed_at"] < _FETCH_RETRY_BACKOFF_SECONDS:
+        if stale_ok:
+            return cached
+        raise _KeyFetchError("an earlier fetch failed; retrying after the backoff")
 
     try:
         resp = httpx.get(certs_url, timeout=5.0)
@@ -79,18 +94,25 @@ def _fetch_cf_public_keys(certs_url: str, force_refresh: bool = False) -> Dict[s
             kid = jwk.get("kid")
             if kid:
                 keys_by_kid[kid] = RSAAlgorithm.from_jwk(jwk)
-    except Exception as e:  # network, HTTP status, bad JSON, bad key: fail closed
+    except Exception as e:  # network, HTTP status, bad JSON, bad key
+        _jwks_cache["failed_url"] = certs_url
+        _jwks_cache["failed_at"] = now
+        if stale_ok:
+            logging.warning(f"Cloudflare Access key refresh failed, using the last good keys: {e}")
+            return cached
         raise _KeyFetchError(e) from e
 
     _jwks_cache["url"] = certs_url
     _jwks_cache["keys"] = keys_by_kid
     _jwks_cache["expires_at"] = now + _JWKS_CACHE_TTL_SECONDS
+    _jwks_cache["failed_url"] = None
+    _jwks_cache["failed_at"] = 0.0
     return keys_by_kid
 
 
 def _claim_forced_refresh() -> bool:
     """True if a forced key refresh may run now; records it if so."""
-    now = time.monotonic()
+    now = _monotonic()
     last = _last_forced_refresh["at"]
     if last is not None and now - last < FORCED_REFRESH_INTERVAL_SECONDS:
         return False

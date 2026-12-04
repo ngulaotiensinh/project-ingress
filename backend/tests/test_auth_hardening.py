@@ -181,7 +181,7 @@ def test_forced_refresh_is_allowed_again_after_the_interval(app_env, monkeypatch
     new_priv, new_jwk = _generate_rsa_pair("rotated-kid")
     calls = _serve_keys(monkeypatch, [app_env["jwk"]], [app_env["jwk"]], [new_jwk])
     clock = [1000.0]
-    monkeypatch.setattr(auth_service.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(auth_service, "_monotonic", lambda: clock[0])
     token = _token(new_priv, kid="rotated-kid")
 
     assert _me(app_env, token).status_code == 401
@@ -205,6 +205,68 @@ def test_key_fetch_failure_logs_one_error(app_env, monkeypatch, caplog):
     errors = _errors(caplog)
     assert len(errors) == 1
     assert "key fetch failed" in errors[0].getMessage()
+
+
+def _failing_get(monkeypatch):
+    """httpx.get always fails; returns the call log."""
+    calls = []
+
+    def fail_get(url, *args, **kwargs):
+        calls.append(url)
+        raise httpx.ConnectError("certs endpoint down")
+
+    monkeypatch.setattr(httpx, "get", fail_get)
+    return calls
+
+
+def _shift_wall_clock(monkeypatch, auth_service, seconds):
+    monkeypatch.setattr(auth_service, "_wall_clock", lambda: time.time() + seconds)
+
+
+def test_expired_keys_still_verify_when_refresh_fails(app_env, monkeypatch, caplog):
+    auth_service = app_env["auth_service"]
+    assert _me(app_env, _token(app_env["priv"])).status_code == 200  # fills the cache
+    calls = _failing_get(monkeypatch)
+    _shift_wall_clock(monkeypatch, auth_service, auth_service._JWKS_CACHE_TTL_SECONDS + 60)
+    caplog.set_level(logging.WARNING)
+
+    assert _me(app_env, _token(app_env["priv"])).status_code == 200
+    assert _me(app_env, _token(app_env["priv"])).status_code == 200
+    assert len(calls) == 1  # the second request waits out the backoff
+    assert not _errors(caplog)
+    assert any("using the last good keys" in r.getMessage() for r in caplog.records)
+
+
+def test_stale_keys_stop_after_the_grace_period(app_env, monkeypatch):
+    auth_service = app_env["auth_service"]
+    assert _me(app_env, _token(app_env["priv"])).status_code == 200
+    _failing_get(monkeypatch)
+    _shift_wall_clock(
+        monkeypatch, auth_service,
+        auth_service._JWKS_CACHE_TTL_SECONDS + auth_service._STALE_KEYS_GRACE_SECONDS + 60,
+    )
+    assert _me(app_env, _token(app_env["priv"])).status_code == 401
+
+
+def test_failed_fetch_is_retried_only_after_the_backoff(app_env, monkeypatch):
+    auth_service = app_env["auth_service"]
+    calls = _failing_get(monkeypatch)
+    for _ in range(3):
+        assert _me(app_env, _token(app_env["priv"])).status_code == 401
+    assert len(calls) == 1
+
+    _serve_keys(monkeypatch, [app_env["jwk"]])
+    _shift_wall_clock(monkeypatch, auth_service, auth_service._FETCH_RETRY_BACKOFF_SECONDS + 1)
+    assert _me(app_env, _token(app_env["priv"])).status_code == 200
+
+
+@pytest.mark.parametrize("kid", [["test-kid-1"], 7, {"k": 1}], ids=["list", "int", "dict"])
+def test_non_string_kid_is_401_without_error_log(app_env, caplog, kid):
+    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT", "kid": kid}).encode())
+    claims = _b64url(json.dumps({"email": OWNER}).encode())
+    caplog.set_level(logging.WARNING)
+    assert _me(app_env, f"{header}.{claims}.c2ln").status_code == 401
+    assert not _errors(caplog)
 
 
 @pytest.mark.parametrize("missing", ["CF_ACCESS_TEAM_DOMAIN", "CF_ACCESS_AUD"])

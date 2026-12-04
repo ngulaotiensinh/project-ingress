@@ -17,11 +17,12 @@ Telegram listener disabled, signs its own tokens with a test RSA key, and fakes
 the Cloudflare key download. A shared fixture refuses outbound network
 connections, so nothing can reach the database in the repo's `.env`.
 
-The Azure-leftover check scans files on disk, so a git-ignored
-`backend/local.settings.json` left from the Azure days makes it fail; delete
-that local file.
+The Azure-leftover check scans tracked files only (`git ls-files`), so
+git-ignored local files do not affect it. The image check applies
+`.dockerignore` the way Docker does, so it needs no Docker daemon.
 
-Frontend logout tests: `cd frontend && npm test`.
+Frontend tests (logout, the `/api` base URL, reload on an expired Access
+session): `cd frontend && npm test`.
 
 ## Cloudflare Access settings
 

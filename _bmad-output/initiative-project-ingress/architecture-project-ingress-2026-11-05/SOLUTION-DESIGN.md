@@ -1,6 +1,6 @@
 # Solution Design — Telegram Task Ingress
 
-Audience: team and stakeholders. Binding rules are in `ARCHITECTURE-SPINE.md` (AD-1..AD-8).
+Audience: team and stakeholders. Binding rules are in `architecture-project-ingress-2026-11-05.md` (AD-1..AD-8).
 
 ## 1. Business
 - **Problem:** tasks assigned in Telegram groups get lost in the chat flow.

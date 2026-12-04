@@ -1,24 +1,23 @@
-from openai import AsyncOpenAI
+"""Task extraction from chat messages with Google Gemini (REST API over httpx)."""
+import asyncio
+import datetime
+import json
 import logging
 import os
-import json
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List
+
+import httpx
 from dotenv import load_dotenv
 
 load_dotenv()
 
-_client: Optional[AsyncOpenAI] = None
-
-
-def _get_openai_client() -> Optional[AsyncOpenAI]:
-    """Lazily create AsyncOpenAI so missing OPENAI_API_KEY does not crash startup."""
-    global _client
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    if not api_key:
-        return None
-    if _client is None:
-        _client = AsyncOpenAI(api_key=api_key)
-    return _client
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+REQUEST_TIMEOUT_SECONDS = 30.0
+# Gemini answers 429/5xx when a model is briefly overloaded; one retry is enough
+# for a listener that handles messages one at a time.
+RETRY_STATUSES = {429, 500, 503}
+RETRY_DELAY_SECONDS = 2.0
 
 SYSTEM_PROMPT = """
 You are an intelligent project manager assistant. Your PRIMARY GOAL is to filter out noise and only extract LEGITIMATE TASKS from chat messages.
@@ -39,43 +38,91 @@ DATA EXTRACTION RULES:
 - ASSIGNEE: aggressive extraction (Person/Dept/Role). Look for names or "everyone".
 - DUE_DATE: YYYY-MM-DD format.
 
-Return a JSON object with a key "tasks" which is a list of task objects:
-{
-  "tasks": [
-    {
-      "title": "Action-oriented summary",
-      "description": "Full details (include original text)",
-      "status": "PENDING",
-      "assignee": "Name/Role",
-      "due_date": "YYYY-MM-DD"
-    }
-  ]
-}
+The response schema fixes the output shape: {"tasks": [{title, description, assignee, due_date}]}.
 If no strict tasks found, return {"tasks": []}.
 """
 
+# Forces the {"tasks": [...]} shape the listener expects. No "status": the
+# listener always stores PENDING, and asking for it made the lite model emit
+# broken JSON (a status string that swallowed the rest of the reply).
+RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "tasks": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "title": {"type": "STRING"},
+                    "description": {"type": "STRING"},
+                    "assignee": {"type": "STRING", "nullable": True},
+                    "due_date": {"type": "STRING", "nullable": True},
+                },
+                "required": ["title"],
+            },
+        }
+    },
+    "required": ["tasks"],
+}
+
+
+def _build_request(text: str) -> Dict[str, Any]:
+    today = datetime.date.today().isoformat()
+    return {
+        "systemInstruction": {
+            "parts": [{"text": f"{SYSTEM_PROMPT}\nToday's date is {today}; resolve relative dates against it."}]
+        },
+        "contents": [{"role": "user", "parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": RESPONSE_SCHEMA,
+            "temperature": 0,
+        },
+    }
+
+
+def _parse_tasks(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        logging.warning(f"Gemini returned no candidates: {payload.get('promptFeedback')}")
+        return []
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    content = "".join(part.get("text", "") for part in parts).strip()
+    if not content:
+        return []
+    data = json.loads(content)
+    tasks = data.get("tasks", []) if isinstance(data, dict) else data
+    if not isinstance(tasks, list):
+        return []
+    return [t for t in tasks if isinstance(t, dict) and str(t.get("title") or "").strip()]
+
+
 async def extract_tasks(text: str) -> List[Dict[str, Any]]:
-    client = _get_openai_client()
-    if client is None:
-        logging.warning("OPENAI_API_KEY is not configured; skipping task extraction.")
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        logging.warning("GEMINI_API_KEY is not configured; skipping task extraction.")
+        return []
+    if not text or not text.strip():
         return []
 
+    model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    url = GEMINI_API_URL.format(model=model)
+    # The key goes in a header, never in the URL, so it stays out of logs.
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+
     try:
-        response = await client.chat.completions.create(
-            model="gpt-3.5-turbo-1106",
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": text}
-            ],
-            response_format={"type": "json_object"}
-        )
-        
-        content = response.choices[0].message.content
-        if not content:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+            for attempt in (1, 2):
+                resp = await client.post(url, headers=headers, json=_build_request(text))
+                if resp.status_code in RETRY_STATUSES and attempt == 1:
+                    logging.warning(f"Gemini {model} answered {resp.status_code}; retrying once.")
+                    await asyncio.sleep(RETRY_DELAY_SECONDS)
+                    continue
+                break
+        if resp.status_code != 200:
+            logging.error(f"Gemini {model} task extraction failed: HTTP {resp.status_code} {resp.text[:300]}")
             return []
-            
-        data = json.loads(content)
-        return data.get("tasks", [])
+        return _parse_tasks(resp.json())
     except Exception as e:
-        print(f"Error extracting tasks: {e}")
+        logging.error(f"Error extracting tasks with Gemini: {e}")
         return []

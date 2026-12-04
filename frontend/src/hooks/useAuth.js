@@ -32,7 +32,7 @@ export function useAuth() {
                     }
                 }
             } else {
-                // Normal auth check (Azure Easy Auth or backend session)
+                // Normal auth check (Cloudflare Access at the edge, or the local dev header)
                 const userData = await checkAuth()
                 setUser(userData)
 
@@ -60,7 +60,7 @@ export function useAuth() {
         setTelegramStatus(null)
     }, [])
 
-    // Check for error in URL on mount (from Azure redirect)
+    // Check for error in URL on mount (from a login redirect)
     useEffect(() => {
         const params = new URLSearchParams(window.location.search)
         const errorParam = params.get('error')

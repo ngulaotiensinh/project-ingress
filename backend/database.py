@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import BigInteger, Column, Integer, String, Text, DateTime, ForeignKey
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 import datetime
@@ -25,7 +25,8 @@ class TelegramMessage(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     telegram_id = Column(Integer, index=True)
-    chat_id = Column(Integer)
+    # Supergroup/channel ids look like -100xxxxxxxxxx: past int4 range.
+    chat_id = Column(BigInteger)
     chat_title = Column(String, nullable=True)
     content = Column(Text)
     sender = Column(String)
@@ -49,7 +50,7 @@ class Task(Base):
     
     message_id = Column(Integer, ForeignKey("messages.id"), nullable=True)
     original_message_id = Column(Integer, nullable=True)
-    chat_id = Column(Integer, nullable=True)
+    chat_id = Column(BigInteger, nullable=True)
     sender = Column(String, nullable=True)
 
     message = relationship("TelegramMessage", back_populates="tasks")
@@ -76,12 +77,13 @@ class TaskComment(Base):
 def seed_owner_user(session_factory=SessionLocal):
     """Seed the configured owner as ADMIN only when the users table is empty (E04-REQ-08)."""
     owner_email = (os.getenv("OWNER_EMAIL") or os.getenv("ADMIN_EMAIL") or "").strip()
-    if not owner_email:
-        return
 
     session = session_factory()
     try:
         if session.query(User).count() == 0:
+            if not owner_email:
+                logging.warning("The users table is empty and OWNER_EMAIL is unset: nobody can sign in.")
+                return
             owner_name = (os.getenv("OWNER_NAME") or os.getenv("ADMIN_NAME") or "Owner").strip() or "Owner"
             session.add(User(
                 email=owner_email,

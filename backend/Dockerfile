@@ -14,13 +14,7 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system dependencies for psycopg2/cryptography build fallbacks
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq-dev \
-    gcc \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Python dependencies
+# Install Python dependencies (all ship wheels; pg8000 is pure Python, so no compiler)
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 

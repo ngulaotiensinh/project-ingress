@@ -1,3 +1,6 @@
+# Patterns match from the build-context root; "**/" makes them match at any
+# depth (Dockerfile copies backend/ and frontend/ whole).
+
 # Git and BMAD docs
 .git/
 .github/
@@ -5,33 +8,35 @@ _bmad/
 _bmad-output/
 
 # Secrets & local env (AD-7, E04-REQ-18)
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-local.settings.json
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/local.settings.json
 
 # Telegram sessions & local DBs (AD-7, E04-REQ-18)
-*.session
-*.session-journal
-anon*
-*.db
-*.sqlite
-*.sqlite3
+**/*.session
+**/*.session-journal
+**/anon*
+**/*.db
+**/*.sqlite
+**/*.sqlite3
 
 # Python caches & tests
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-.pytest_cache/
+**/__pycache__/
+**/*.py[cod]
+**/.venv/
+**/venv/
+**/.pytest_cache/
+**/.python_packages/
 test_scripts/
 test_extraction.py
 
 # Node build artifacts
-frontend/node_modules/
+**/node_modules/
 frontend/dist/
 frontend/.vite/
-*.log
-*.zip
+**/*.log
+**/*.zip
+**/.DS_Store

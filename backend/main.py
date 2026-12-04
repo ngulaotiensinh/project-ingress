@@ -63,31 +63,40 @@ def health_check():
     return {"status": "ok"}
 
 
-# Serve built React SPA from the same origin (AD-13, E04-REQ-12)
-STATIC_DIR = os.path.join(current_dir, "static")
-if os.path.isdir(STATIC_DIR):
-    assets_dir = os.path.join(STATIC_DIR, "assets")
+def mount_dashboard(target_app: FastAPI, static_dir: str) -> None:
+    """Serve the built React SPA from the same origin (AD-13, E04-REQ-12).
+
+    Register after the API routes: the catch-all must not shadow them.
+    """
+    if not os.path.isdir(static_dir):
+        return
+
+    assets_dir = os.path.join(static_dir, "assets")
     if os.path.isdir(assets_dir):
-        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+        target_app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
-    _index_html = os.path.join(STATIC_DIR, "index.html")
-    _static_root = os.path.realpath(STATIC_DIR)
+    index_html = os.path.join(static_dir, "index.html")
+    static_root = os.path.realpath(static_dir)
 
-    @app.get("/", include_in_schema=False)
+    # no-store keeps a cached dashboard from showing while the PC is off (E04-REQ-21).
+    @target_app.get("/", include_in_schema=False)
     def serve_spa_root():
-        if os.path.isfile(_index_html):
-            return FileResponse(_index_html, headers={"Cache-Control": "no-store"})
+        if os.path.isfile(index_html):
+            return FileResponse(index_html, headers={"Cache-Control": "no-store"})
         raise HTTPException(status_code=404, detail="Dashboard not built")
 
-    @app.get("/{full_path:path}", include_in_schema=False)
+    @target_app.get("/{full_path:path}", include_in_schema=False)
     def serve_spa_fallback(full_path: str):
         if full_path == "api" or full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not Found")
 
-        candidate = os.path.realpath(os.path.join(_static_root, full_path))
-        if candidate.startswith(_static_root + os.sep) and os.path.isfile(candidate):
+        candidate = os.path.realpath(os.path.join(static_root, full_path))
+        if candidate.startswith(static_root + os.sep) and os.path.isfile(candidate):
             return FileResponse(candidate)
 
-        if os.path.isfile(_index_html):
-            return FileResponse(_index_html, headers={"Cache-Control": "no-store"})
+        if os.path.isfile(index_html):
+            return FileResponse(index_html, headers={"Cache-Control": "no-store"})
         raise HTTPException(status_code=404, detail="Not Found")
+
+
+mount_dashboard(app, os.path.join(current_dir, "static"))

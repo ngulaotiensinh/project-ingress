@@ -1,10 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
-from typing import List
+from typing import List, Optional
 
 import schemas
 import database
-from database import Task, TaskComment
+from database import Task, TaskComment, TelegramMessage
 from shared.db_utils import get_db_session as get_db
 from services.auth_service import validate_user
 
@@ -28,9 +29,38 @@ def get_current_admin(request: Request):
     return user
 
 
+@router.get("/groups", response_model=List[schemas.GroupResponse])
+def read_groups(db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+    """The Telegram chats that produced tasks, for the dashboard's group filter."""
+    pending = func.sum(case((Task.status != 'DONE', 1), else_=0))
+    rows = (
+        db.query(
+            TelegramMessage.chat_id,
+            func.max(TelegramMessage.chat_title),
+            func.count(Task.id),
+            pending,
+        )
+        .join(Task, Task.message_id == TelegramMessage.id)
+        .filter(TelegramMessage.chat_id.isnot(None))
+        .group_by(TelegramMessage.chat_id)
+        .all()
+    )
+    groups = [
+        {"chat_id": chat_id, "chat_title": title, "task_count": total, "pending_count": int(pending_count or 0)}
+        for chat_id, title, total, pending_count in rows
+    ]
+    groups.sort(key=lambda g: (g["chat_title"] or "").lower())
+    return groups
+
+
 @router.get("/", response_model=List[schemas.TaskResponse])
-def read_tasks(skip: int = 0, limit: int = 100, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
-    tasks = db.query(Task).order_by(Task.created_at.desc()).offset(skip).limit(limit).all()
+def read_tasks(skip: int = 0, limit: int = 100, chat_id: Optional[int] = None,
+               db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+    query = db.query(Task)
+    if chat_id is not None:
+        query = query.join(TelegramMessage, Task.message_id == TelegramMessage.id).filter(
+            TelegramMessage.chat_id == chat_id)
+    tasks = query.order_by(Task.created_at.desc()).offset(skip).limit(limit).all()
     
     # Post-process to include Message comments
     results = []
@@ -59,13 +89,14 @@ def read_tasks(skip: int = 0, limit: int = 100, db: Session = Depends(get_db), u
             "status": t.status,
             "created_at": t.created_at,
             "original_message_id": t.original_message_id,
-            "chat_id": t.chat_id,
+            "chat_id": t.message.chat_id if t.message else t.chat_id,
             "sender": t.message.sender if t.message else (t.sender or "Unknown"),
             "message_id": t.message_id,
             "due_date": t.due_date,
             "assignee": t.assignee,
             "comments": all_comments,
-            "chat_title": t.message.chat_title if t.message else "Unknown"
+            "chat_title": t.message.chat_title if t.message else "Unknown",
+            "message_time": t.message.created_at if t.message else None,
         }
         results.append(task_dict)
         

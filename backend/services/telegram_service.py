@@ -118,7 +118,8 @@ async def ingest_message(message) -> bool:
         text = message.message or ""
         logging.info(f"Telegram message {message.id} from {sender_name} in '{chat_title}' ({chat_id})")
 
-        db_message = save_message_to_db(message.id, chat_id, text, sender_name, chat_title)
+        db_message = save_message_to_db(message.id, chat_id, text, sender_name, chat_title,
+                                        sent_at=getattr(message, 'date', None))
 
         # A reply to a stored message becomes a comment on it, not a new task.
         if message.is_reply:
@@ -230,7 +231,16 @@ def get_message_by_telegram_id(telegram_id, chat_id):
     finally:
         db.close()
 
-def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None):
+def _to_naive_utc(value):
+    """Telegram dates are aware UTC; the DB columns hold naive UTC (utcnow)."""
+    if not isinstance(value, datetime.datetime):
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None, sent_at=None):
     db = SessionLocal()
     try:
         # Check if exists (dedup)
@@ -243,7 +253,9 @@ def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None):
             chat_id=chat_id,
             content=content,
             sender=sender,
-            chat_title=chat_title
+            chat_title=chat_title,
+            # The time it was sent on Telegram, so backfilled messages keep their real time.
+            created_at=_to_naive_utc(sent_at) or datetime.datetime.utcnow(),
         )
         db.add(new_msg)
         db.commit()

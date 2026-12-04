@@ -39,7 +39,15 @@ class TaskResponse(TaskBase):
     due_date: Optional[str]
     assignee: Optional[str]
     chat_title: Optional[str]
+    message_time: Optional[datetime] = None
     comments: List[CommentResponse] = []
 
     class Config:
         from_attributes = True
+
+
+class GroupResponse(BaseModel):
+    chat_id: int
+    chat_title: Optional[str]
+    task_count: int
+    pending_count: int

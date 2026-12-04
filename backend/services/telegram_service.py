@@ -5,8 +5,8 @@ import asyncio
 from dotenv import load_dotenv
 
 from services.ai_service import extract_tasks
-from database import Task
-from shared.db_utils import get_db_session
+from database import Task, TelegramMessage, TaskComment
+from shared.db_utils import SessionLocal
 
 load_dotenv()
 
@@ -136,7 +136,6 @@ async def start_telegram_listener():
 def get_message_by_telegram_id(telegram_id, chat_id):
     db = SessionLocal()
     try:
-        from ..database import TelegramMessage
         return db.query(TelegramMessage).filter(
             TelegramMessage.telegram_id == telegram_id,
             TelegramMessage.chat_id == chat_id
@@ -147,7 +146,6 @@ def get_message_by_telegram_id(telegram_id, chat_id):
 def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None):
     db = SessionLocal()
     try:
-        from ..database import TelegramMessage
         # Check if exists (dedup)
         existing = db.query(TelegramMessage).filter(TelegramMessage.telegram_id == telegram_id, TelegramMessage.chat_id == chat_id).first()
         if existing:
@@ -173,7 +171,6 @@ def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None):
 def save_comment(message_id, content):
     db = SessionLocal()
     try:
-        from ..database import TaskComment
         new_comment = TaskComment(
             message_id=message_id,
             content=content

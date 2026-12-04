@@ -23,8 +23,9 @@ export default function TelegramCodePage({ onSuccess, onError }) {
                 onError?.(result.message)
             }
         } catch (err) {
-            setError(err.message || 'Failed to submit code')
-            onError?.(err.message)
+            const message = err.response?.data?.detail || err.message || 'Failed to submit code'
+            setError(message)
+            onError?.(message)
         } finally {
             setLoading(false)
         }

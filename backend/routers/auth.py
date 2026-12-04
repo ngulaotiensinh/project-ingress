@@ -53,16 +53,21 @@ async def telegram_status(request: Request):
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     
-    status_info = telegram_service.get_telegram_status()
+    status_info = dict(telegram_service.get_telegram_status())
+    # Tells the dashboard whether to show the code page to this user (role from the DB).
+    status_info["can_submit_code"] = user.get("role") == "ADMIN"
     return status_info
 
 @router.post("/telegram/code")
 async def submit_telegram_code(request: Request, body: TelegramCodeRequest):
-    """Submits Telegram verification code."""
+    """Submits Telegram verification code. ADMIN only (AD-6): it logs the
+    ingestion Telegram account in, so it must not be open to every user."""
     user = validate_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    
+    if user.get("role") != "ADMIN":
+        raise HTTPException(status_code=403, detail="Only an ADMIN can connect Telegram")
+
     result = await telegram_service.submit_verification_code(body.code)
     return result
 

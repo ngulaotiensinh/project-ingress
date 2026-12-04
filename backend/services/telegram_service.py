@@ -1,5 +1,5 @@
 from telethon import TelegramClient, events
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError
 import os
 import asyncio
 from dotenv import load_dotenv
@@ -37,13 +37,10 @@ def ensure_client():
 
 # Telegram connection state
 telegram_state = {
-    "status": "DISCONNECTED",  # DISCONNECTED, CODE_REQUIRED, CONNECTED
+    "status": "DISCONNECTED",  # DISCONNECTED, CODE_REQUIRED, CONNECTED, 2FA_REQUIRED
     "phone_code_hash": None,
     "error": None
 }
-
-# Pending code future for async code submission
-pending_code_future = None
 
 # Parse target groups from env
 TARGET_GROUPS = []
@@ -59,79 +56,106 @@ if target_groups_str:
         except ValueError:
             TARGET_GROUPS.append(item)
 
-async def start_telegram_listener():
-    print(f"Starting Telegram Client... Listening to: {TARGET_GROUPS}")
-    ensure_client()
-    await client.start(phone=PHONE)
-    print("Telegram Client Started!")
+async def handle_new_message(event):
+    """Ingestion pipeline for one Telegram message (AD-4)."""
+    chat_id = event.chat_id
+
+    sender = await event.get_sender()
+    sender_name = "Unknown"
+    if sender:
+        # Try First Name -> Username -> Title (if channel)
+        sender_name = getattr(sender, 'first_name', None)
+        if not sender_name:
+            sender_name = getattr(sender, 'username', None)
+        if not sender_name:
+            sender_name = getattr(sender, 'title', 'Unknown')
     
-    # You can Filter chats here if needed
-    @client.on(events.NewMessage)
-    async def handler(event):
-        chat_id = event.chat_id
+    text = event.message.message
+    
+    # DEBUG: Print everything so user can find the ID
+    print(f"DEBUG: Msg from {sender_name} | Chat ID: {chat_id} | Username: {getattr(await event.get_chat(), 'username', 'N/A')}")
 
-        sender = await event.get_sender()
-        sender_name = "Unknown"
-        if sender:
-            # Try First Name -> Username -> Title (if channel)
-            sender_name = getattr(sender, 'first_name', None)
-            if not sender_name:
-                sender_name = getattr(sender, 'username', None)
-            if not sender_name:
-                sender_name = getattr(sender, 'title', 'Unknown')
-        
-        text = event.message.message
-        
-        # DEBUG: Print everything so user can find the ID
-        print(f"DEBUG: Msg from {sender_name} | Chat ID: {chat_id} | Username: {getattr(await event.get_chat(), 'username', 'N/A')}")
+    # Helper to get username if it's a channel/group with username
+    chat = await event.get_chat()
+    chat_username = getattr(chat, 'username', '')
+    chat_title = getattr(chat, 'title', None)
+    if not chat_title:
+         # Fallback for private chats or where title is missing
+         chat_title = getattr(chat, 'first_name', 'Private Chat')
 
-        # Helper to get username if it's a channel/group with username
-        chat = await event.get_chat()
-        chat_username = getattr(chat, 'username', '')
-        chat_title = getattr(chat, 'title', None)
-        if not chat_title:
-             # Fallback for private chats or where title is missing
-             chat_title = getattr(chat, 'first_name', 'Private Chat')
-
-        print(f"DEBUG: Extracted Chat Title: '{chat_title}' for Chat ID: {chat_id}")
+    print(f"DEBUG: Extracted Chat Title: '{chat_title}' for Chat ID: {chat_id}")
 
 
-        
-        # Filter Logic
-        is_allowed = False
-        if not TARGET_GROUPS:
+    
+    # Filter Logic
+    is_allowed = False
+    if not TARGET_GROUPS:
+         is_allowed = True
+    else:
+        if chat_id in TARGET_GROUPS:
+            is_allowed = True
+        elif chat_username and chat_username in TARGET_GROUPS:
              is_allowed = True
-        else:
-            if chat_id in TARGET_GROUPS:
-                is_allowed = True
-            elif chat_username and chat_username in TARGET_GROUPS:
-                 is_allowed = True
-        
-        if not is_allowed:
-            print(f"-> Skipped (Not in TARGET_GROUPS)")
-            return
+    
+    if not is_allowed:
+        print(f"-> Skipped (Not in TARGET_GROUPS)")
+        return
 
-        # SAVE MESSAGE TO DB
-        db_message = save_message_to_db(event.id, chat_id, text, sender_name, chat_title)
-        
-        # CHECK IF REPLY
-        if event.is_reply:
-            reply_obj = await event.get_reply_message()
-            if reply_obj:
-                 # Check if the original message exists in our DB
-                original_msg = get_message_by_telegram_id(reply_obj.id, chat_id)
-                if original_msg:
-                    print(f"-> This is a REPLY to Message ID {original_msg.id}. Saving as comment.")
-                    save_comment(original_msg.id, text)
-                    return # Stop processing as new task since it's a comment
+    # SAVE MESSAGE TO DB
+    db_message = save_message_to_db(event.id, chat_id, text, sender_name, chat_title)
+    
+    # CHECK IF REPLY
+    if event.is_reply:
+        reply_obj = await event.get_reply_message()
+        if reply_obj:
+             # Check if the original message exists in our DB
+            original_msg = get_message_by_telegram_id(reply_obj.id, chat_id)
+            if original_msg:
+                print(f"-> This is a REPLY to Message ID {original_msg.id}. Saving as comment.")
+                save_comment(original_msg.id, text)
+                return # Stop processing as new task since it's a comment
 
-        # Call AI Service for Task Extraction
-        print(f"-> Processing message content for tasks...")
-        extracted_tasks = await extract_tasks(text)
-        
-        if extracted_tasks and db_message:
-            print(f"Found {len(extracted_tasks)} tasks.")
-            save_tasks(extracted_tasks, db_message.id)
+    # Call AI Service for Task Extraction
+    print(f"-> Processing message content for tasks...")
+    extracted_tasks = await extract_tasks(text)
+    
+    if extracted_tasks and db_message:
+        print(f"Found {len(extracted_tasks)} tasks.")
+        save_tasks(extracted_tasks, db_message.id)
+
+
+_handler_registered = False
+
+def _register_handler():
+    """Attach the message handler once, after the client is authorized."""
+    global _handler_registered
+    if _handler_registered:
+        return
+    client.add_event_handler(handle_new_message, events.NewMessage)
+    _handler_registered = True
+
+async def start_telegram_listener():
+    """
+    Connects to Telegram without ever prompting on stdin.
+    - Session already authorized: start listening right away.
+    - Not authorized: request a login code and set status CODE_REQUIRED.
+      The dashboard then posts the code to /api/auth/telegram/code, and
+      submit_verification_code() finishes the login and starts listening.
+    """
+    print(f"Starting Telegram Client... Listening to: {TARGET_GROUPS}")
+    if not (API_ID and API_HASH and PHONE):
+        telegram_state["status"] = "DISCONNECTED"
+        telegram_state["error"] = "API_ID, API_HASH and PHONE_NUMBER must be set"
+        print(f"Telegram not started: {telegram_state['error']}")
+        return
+
+    if await init_telegram_connection():
+        _register_handler()
+        print("Telegram Client Started!")
+    elif telegram_state["status"] == "CODE_REQUIRED":
+        print("Telegram login code sent. Enter it on the dashboard to start listening.")
+    else:
+        print(f"Telegram connection failed: {telegram_state['error']}")
 
 def get_message_by_telegram_id(telegram_id, chat_id):
     db = SessionLocal()
@@ -217,21 +241,44 @@ def get_telegram_status():
 
 async def submit_verification_code(code: str):
     """Submits the Telegram verification code."""
-    global telegram_state, pending_code_future
-    
+    global telegram_state
+
+    if telegram_state["status"] == "CONNECTED":
+        return {"status": "success", "message": "Telegram already connected"}
+
+    # No code was ever requested (e.g. startup failed): request one now.
+    if not telegram_state["phone_code_hash"]:
+        await init_telegram_connection()
+        if telegram_state["status"] == "CONNECTED":
+            _register_handler()
+            return {"status": "success", "message": "Telegram connected successfully"}
+        return {"status": "error", "message": telegram_state["error"] or "A new code was sent to Telegram. Enter that code."}
+
     try:
         ensure_client()
         if not client.is_connected():
             await client.connect()
-        
+
         # Sign in with the code
-        await client.sign_in(PHONE, code)
-        
+        await client.sign_in(PHONE, code, phone_code_hash=telegram_state["phone_code_hash"])
+
         telegram_state["status"] = "CONNECTED"
         telegram_state["error"] = None
-        
+        telegram_state["phone_code_hash"] = None
+        _register_handler()
+        print("Telegram Client Started!")
+
         return {"status": "success", "message": "Telegram connected successfully"}
-        
+
+    except PhoneCodeInvalidError:
+        telegram_state["error"] = "Invalid code"
+        return {"status": "error", "message": "Invalid code, please try again"}
+
+    except PhoneCodeExpiredError:
+        telegram_state["phone_code_hash"] = None
+        await init_telegram_connection()
+        return {"status": "error", "message": telegram_state["error"] or "Code expired. A new code was sent to Telegram."}
+
     except SessionPasswordNeededError:
         telegram_state["status"] = "2FA_REQUIRED"
         telegram_state["error"] = "Two-factor authentication required"
@@ -252,12 +299,14 @@ async def init_telegram_connection():
         
         if await client.is_user_authorized():
             telegram_state["status"] = "CONNECTED"
+            telegram_state["error"] = None
             return True
-        
+
         # Request code
         result = await client.send_code_request(PHONE)
         telegram_state["phone_code_hash"] = result.phone_code_hash
         telegram_state["status"] = "CODE_REQUIRED"
+        telegram_state["error"] = None
         return False
         
     except Exception as e:

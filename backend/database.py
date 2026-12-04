@@ -1,7 +1,9 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 import datetime
+import logging
+import os
 
 from shared.db_utils import engine, SessionLocal
 
@@ -71,5 +73,43 @@ class TaskComment(Base):
     message = relationship("TelegramMessage", back_populates="comments")
 
 
+def seed_owner_user(session_factory=SessionLocal):
+    """Seed the configured owner as ADMIN only when the users table is empty (E04-REQ-08)."""
+    owner_email = (os.getenv("OWNER_EMAIL") or os.getenv("ADMIN_EMAIL") or "").strip()
+    if not owner_email:
+        return
+
+    session = session_factory()
+    try:
+        if session.query(User).count() == 0:
+            owner_name = (os.getenv("OWNER_NAME") or os.getenv("ADMIN_NAME") or "Owner").strip() or "Owner"
+            session.add(User(
+                email=owner_email,
+                full_name=owner_name,
+                role="ADMIN",
+            ))
+            session.commit()
+    finally:
+        session.close()
+
+
+def run_migrations():
+    """Run Alembic migrations to head (E04-REQ-17)."""
+    from alembic import command
+    from alembic.config import Config
+
+    backend_dir = os.path.dirname(os.path.abspath(__file__))
+    alembic_ini = os.path.join(backend_dir, "alembic.ini")
+    cfg = Config(alembic_ini)
+    cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
+    cfg.attributes["skip_logging_config"] = True
+    try:
+        command.upgrade(cfg, "head")
+    except Exception:
+        logging.exception("Database migration failed.")
+        raise
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
+    seed_owner_user()

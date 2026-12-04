@@ -1,0 +1,10 @@
+# Optional local-dev override (exposes ports on localhost only for ENV=local testing):
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+services:
+  db:
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+
+  app:
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"

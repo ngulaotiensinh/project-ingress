@@ -1,8 +1,6 @@
 import { useState, useEffect } from 'react'
-import axios from 'axios'
 import { CheckCircle, Circle, Clock, AlertCircle, RefreshCw, MessageSquare, Send, X, LogOut, User } from 'lucide-react'
-
-const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000/api/tasks"
+import { apiClient } from '../api/auth'
 
 export default function TaskDashboard({ user, onLogout }) {
     const [tasks, setTasks] = useState([])
@@ -11,16 +9,10 @@ export default function TaskDashboard({ user, onLogout }) {
     const [selectedTask, setSelectedTask] = useState(null)
     const [commentText, setCommentText] = useState("")
 
-    // Get auth token
-    const getAuthHeaders = () => {
-        const token = localStorage.getItem('auth_token')
-        return token ? { Authorization: `Bearer ${token}` } : {}
-    }
-
     const fetchTasks = async () => {
         try {
             setError(null)
-            const response = await axios.get(API_URL, { headers: getAuthHeaders() })
+            const response = await apiClient.get('/tasks/')
             setTasks(response.data)
 
             if (selectedTask) {
@@ -51,7 +43,7 @@ export default function TaskDashboard({ user, onLogout }) {
             const updatedTasks = tasks.map(t => t.id === task.id ? { ...t, status: newStatus } : t)
             setTasks(updatedTasks)
 
-            await axios.put(`${API_URL}/${task.id}/status?status=${newStatus}`, null, { headers: getAuthHeaders() })
+            await apiClient.put(`/tasks/${task.id}/status`, null, { params: { status: newStatus } })
             fetchTasks()
         } catch (err) {
             console.error("Failed to update status", err)
@@ -64,7 +56,7 @@ export default function TaskDashboard({ user, onLogout }) {
         if (!commentText.trim() || !selectedTask) return
 
         try {
-            await axios.post(`${API_URL}/${selectedTask.id}/comments`, { content: commentText }, { headers: getAuthHeaders() })
+            await apiClient.post(`/tasks/${selectedTask.id}/comments`, { content: commentText })
             setCommentText("")
             fetchTasks()
         } catch (err) {

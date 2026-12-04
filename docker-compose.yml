@@ -1,0 +1,46 @@
+services:
+  db:
+    image: postgres:16.16-alpine
+    container_name: ingress-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ingress}
+      POSTGRES_USER: ${POSTGRES_USER:-ingress}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ingress_local_pw}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ingress} -d ${POSTGRES_DB:-ingress}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: ingress-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DB_URL: ${DB_URL:-postgresql://${POSTGRES_USER:-ingress}:${POSTGRES_PASSWORD:-ingress_local_pw}@db:5432/${POSTGRES_DB:-ingress}}
+      TELEGRAM_SESSION_PATH: /app/data/anon
+    volumes:
+      - telegram_session:/app/data
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    container_name: ingress-cloudflared
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+
+volumes:
+  postgres_data:
+  telegram_session:

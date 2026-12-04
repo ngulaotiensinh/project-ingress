@@ -1,59 +1,169 @@
-import base64
-import json
 import logging
 import os
-from fastapi import Request, HTTPException
+import time
+from typing import Any, Dict, Optional
+
+import httpx
+import jwt
+from fastapi import Request
+from jwt.algorithms import RSAAlgorithm
 from sqlalchemy import text
 
 from shared.db_utils import get_db_session
+
+_JWKS_CACHE_TTL_SECONDS = 3600
+_jwks_cache: Dict[str, Any] = {
+    "url": None,
+    "keys": {},
+    "expires_at": 0.0,
+}
 
 
 def is_local_env() -> bool:
     """True only when ENV is explicitly set to 'local'. Unset means not local."""
     return os.getenv("ENV", "").strip().lower() == "local"
 
+
+def _get_header(req: Request, name: str) -> Optional[str]:
+    """Read a header case-insensitively across Starlette Headers and test dict mocks."""
+    headers = getattr(req, "headers", None)
+    if not headers:
+        return None
+    val = headers.get(name)
+    if val is not None:
+        return val
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return v
+    return None
+
+
+def _normalize_team_host(raw_domain: str) -> str:
+    host = raw_domain.strip().rstrip("/")
+    if host.startswith("https://"):
+        host = host[len("https://"):]
+    elif host.startswith("http://"):
+        host = host[len("http://"):]
+    return host.split("/")[0]
+
+
+def _fetch_cf_public_keys(certs_url: str, force_refresh: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    if (
+        not force_refresh
+        and _jwks_cache["url"] == certs_url
+        and _jwks_cache["keys"]
+        and now < _jwks_cache["expires_at"]
+    ):
+        return _jwks_cache["keys"]
+
+    resp = httpx.get(certs_url, timeout=5.0)
+    resp.raise_for_status()
+    payload = resp.json()
+    keys_by_kid: Dict[str, Any] = {}
+    for jwk in payload.get("keys", []):
+        kid = jwk.get("kid")
+        if kid:
+            keys_by_kid[kid] = RSAAlgorithm.from_jwk(jwk)
+
+    _jwks_cache["url"] = certs_url
+    _jwks_cache["keys"] = keys_by_kid
+    _jwks_cache["expires_at"] = now + _JWKS_CACHE_TTL_SECONDS
+    return keys_by_kid
+
+
+def _verify_cloudflare_jwt(token: str) -> Optional[str]:
+    """Verify a Cloudflare Access JWT assertion and return the authenticated email."""
+    raw_team_domain = os.getenv("CF_ACCESS_TEAM_DOMAIN", "").strip()
+    cf_aud = os.getenv("CF_ACCESS_AUD", "").strip()
+    if not raw_team_domain or not cf_aud:
+        logging.warning("Cloudflare Access JWT received but CF_ACCESS_TEAM_DOMAIN or CF_ACCESS_AUD is unset.")
+        return None
+
+    team_host = _normalize_team_host(raw_team_domain)
+    certs_url = f"https://{team_host}/cdn-cgi/access/certs"
+    expected_issuer = f"https://{team_host}"
+
+    try:
+        header = jwt.get_unverified_header(token)
+        kid = header.get("kid")
+        if not kid:
+            logging.warning("Cloudflare Access JWT missing 'kid' header.")
+            return None
+
+        keys = _fetch_cf_public_keys(certs_url)
+        public_key = keys.get(kid)
+        if public_key is None:
+            keys = _fetch_cf_public_keys(certs_url, force_refresh=True)
+            public_key = keys.get(kid)
+        if public_key is None:
+            logging.warning(f"No matching Cloudflare Access public key for kid={kid}.")
+            return None
+
+        claims = jwt.decode(
+            token,
+            key=public_key,
+            algorithms=["RS256"],
+            audience=cf_aud,
+            issuer=expected_issuer,
+            options={"require": ["exp", "iss", "aud"]},
+        )
+        email = claims.get("email")
+        if not email or not isinstance(email, str):
+            logging.warning("Cloudflare Access JWT has no valid email claim.")
+            return None
+        return email.strip()
+    except jwt.PyJWTError as e:
+        logging.warning(f"Cloudflare Access JWT verification failed: {e}")
+        return None
+    except Exception as e:
+        logging.error(f"Unexpected error verifying Cloudflare Access JWT: {e}")
+        return None
+
+
 def validate_user(req: Request):
     """
-    Validates user from Azure Easy Auth Headers.
+    Validates user from verified Cloudflare Access JWT (or X-Dev-User when ENV=local).
+    Forged identity headers without a valid Cloudflare token are always rejected.
     Returns user dict {email, role, full_name} or None if unauthorized.
     """
-    email = req.headers.get("X-MS-CLIENT-PRINCIPAL-NAME")
-    
-    # Fallback: Decode SWA Blob if name header is missing
-    if not email:
-        header_blob = req.headers.get("x-ms-client-principal")
-        if header_blob:
-            try:
-                decoded = base64.b64decode(header_blob).decode('utf-8')
-                principal = json.loads(decoded)
-                email = principal.get("userDetails")
-                logging.info(f"Decoded email from SWA blob: {email}")
-            except Exception as e:
-                logging.error(f"Failed to decode x-ms-client-principal: {e}")
-    
+    email: Optional[str] = None
+
+    cf_jwt = _get_header(req, "Cf-Access-Jwt-Assertion")
+    if not cf_jwt:
+        cookies = getattr(req, "cookies", None) or {}
+        cf_jwt = cookies.get("CF_Authorization")
+
+    if cf_jwt:
+        email = _verify_cloudflare_jwt(cf_jwt)
+
     # LOCAL DEV ONLY: impersonation header, honored only when ENV=local (AD-6).
     # Anywhere else it would let any caller pose as any whitelisted user.
-    dev_user = req.headers.get("X-Dev-User")
+    dev_user = _get_header(req, "X-Dev-User")
     if not email and dev_user:
         if is_local_env():
-            email = dev_user
+            email = dev_user.strip()
         else:
             logging.warning("Ignored X-Dev-User header: ENV is not 'local'.")
 
     if not email:
-        logging.warning("No auth header found.")
+        logging.warning("No valid auth token found.")
         return None
-        
+
     session = get_db_session()
     try:
-        result = session.execute(text("SELECT email, role, full_name FROM users WHERE email = :email"), {"email": email})
+        result = session.execute(
+            text("SELECT email, role, full_name FROM users WHERE LOWER(email) = LOWER(:email)"),
+            {"email": email},
+        )
         user = result.fetchone()
-        
+
         if user:
             return {
                 "email": user[0],
                 "role": user[1],
-                "full_name": user[2]
+                "full_name": user[2],
             }
         else:
             logging.warning(f"User {email} not found in whitelist.")
@@ -64,13 +174,14 @@ def validate_user(req: Request):
     finally:
         session.close()
 
+
 def require_role(req: Request, role: str):
     """Dependency helper to enforce role."""
     user = validate_user(req)
     if not user:
         return False, "Unauthorized", None
-        
-    if user['role'] != role and user['role'] != 'ADMIN':
+
+    if user["role"] != role and user["role"] != "ADMIN":
         return False, "Forbidden", user
-        
+
     return True, None, user

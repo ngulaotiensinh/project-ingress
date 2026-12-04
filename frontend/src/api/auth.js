@@ -2,22 +2,21 @@ import axios from 'axios'
 
 const API_BASE = import.meta.env.VITE_API_URL?.includes('/tasks')
     ? import.meta.env.VITE_API_URL.replace('/tasks', '')
-    : (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api')
+    : (import.meta.env.VITE_API_URL || '/api')
 
-// For Azure Easy Auth, we can also check /.auth/me directly
-const isAzure = window.location.hostname.includes('azurestaticapps.net') ||
-    window.location.hostname.includes('azure')
+const isLocalHost = () =>
+    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
 
-// Create axios instance
-const authApi = axios.create({
+// Shared axios instance for both auth and task endpoints
+export const apiClient = axios.create({
     baseURL: API_BASE,
-    withCredentials: true, // Important for Azure Easy Auth cookies
+    withCredentials: true, // Sends Cloudflare Access CF_Authorization cookie on same-origin
 })
 
-// Add dev header for local development
-authApi.interceptors.request.use((config) => {
+// Add X-Dev-User header only on localhost when dev_user is set
+apiClient.interceptors.request.use((config) => {
     const devUser = localStorage.getItem('dev_user')
-    if (devUser && !isAzure) {
+    if (devUser && isLocalHost()) {
         config.headers['X-Dev-User'] = devUser
     }
     return config
@@ -25,29 +24,7 @@ authApi.interceptors.request.use((config) => {
 
 export const checkAuth = async () => {
     try {
-        // On Azure, try /.auth/me first (Azure Easy Auth endpoint)
-        if (isAzure) {
-            try {
-                const azureAuth = await axios.get('/.auth/me', { withCredentials: true })
-                if (azureAuth.data && azureAuth.data.length > 0) {
-                    const principal = azureAuth.data[0]
-                    const email = principal.user_claims?.find(c => c.typ === 'preferred_username')?.val ||
-                        principal.user_claims?.find(c => c.typ === 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress')?.val ||
-                        principal.user_id
-                    return {
-                        email: email,
-                        full_name: principal.user_claims?.find(c => c.typ === 'name')?.val || email,
-                        role: 'USER' // Default role, actual role comes from DB check
-                    }
-                }
-            } catch (e) {
-                // Not authenticated on Azure
-                return null
-            }
-        }
-
-        // Fallback to backend /auth/me
-        const response = await authApi.get('/auth/me')
+        const response = await apiClient.get('/auth/me')
         return response.data.user
     } catch (error) {
         if (error.response?.status === 401) {
@@ -59,7 +36,7 @@ export const checkAuth = async () => {
 
 export const getTelegramStatus = async () => {
     try {
-        const response = await authApi.get('/auth/telegram/status')
+        const response = await apiClient.get('/auth/telegram/status')
         return response.data
     } catch (error) {
         console.error('Failed to get telegram status:', error)
@@ -68,30 +45,29 @@ export const getTelegramStatus = async () => {
 }
 
 export const submitTelegramCode = async (code) => {
-    const response = await authApi.post('/auth/telegram/code', { code })
+    const response = await apiClient.post('/auth/telegram/code', { code })
     return response.data
 }
 
 export const logout = async () => {
     localStorage.removeItem('dev_user')
 
-    if (isAzure) {
-        // Redirect to Azure logout
-        window.location.href = '/.auth/logout?post_logout_redirect_uri=' + window.location.origin
+    if (!isLocalHost()) {
+        window.location.href = '/cdn-cgi/access/logout'
         return
     }
 
-    // For local dev, just clear state
     window.location.reload()
 }
 
 export const getLoginUrl = () => {
-    if (isAzure) {
-        // Azure Easy Auth login endpoint
-        return '/.auth/login/aad?post_login_redirect_uri=' + window.location.origin
-    }
-    // For local dev, we don't have OAuth - use dev user prompt
+    // Cloudflare Access authenticates at the edge before traffic reaches the app.
+    // On localhost, return null so LandingPage displays the local Dev Login option.
     return null
+}
+
+export const canUseLocalDevLogin = () => {
+    return isLocalHost()
 }
 
 export const setDevUser = (email) => {

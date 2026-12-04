@@ -75,14 +75,14 @@ export const submitTelegramCode = async (code) => {
 export const logout = async () => {
     localStorage.removeItem('dev_user')
 
-    if (isAzure) {
-        // Redirect to Azure logout
-        window.location.href = '/.auth/logout?post_logout_redirect_uri=' + window.location.origin
+    if (import.meta.env.DEV) {
+        // Vite dev server: no Cloudflare in front, just clear state
+        window.location.reload()
         return
     }
 
-    // For local dev, just clear state
-    window.location.reload()
+    // Built dashboard behind Cloudflare Access: end the Access session
+    window.location.href = '/cdn-cgi/access/logout'
 }
 
 export const getLoginUrl = () => {

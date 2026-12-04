@@ -1,6 +1,7 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, Depends
 from fastapi.middleware.cors import CORSMiddleware
 import asyncio
+import logging
 import os
 import sys
 
@@ -12,6 +13,7 @@ if current_dir not in sys.path:
 # Now use absolute imports for Azure Functions compatibility
 from database import init_db
 from routers import tasks, auth
+from services.auth_service import require_user, seed_owner
 from services.telegram_service import start_telegram_listener, stop_telegram_listener
 
 app = FastAPI(title="Telegram Tasks Ingress")
@@ -33,8 +35,10 @@ app.add_middleware(
 )
 
 # Create API Router to mount everything under /api
-# This aligns local dev with Azure Functions default prefix
-api_router = APIRouter(prefix="/api")
+# This aligns local dev with Azure Functions default prefix.
+# Every route under it, current and future, passes the Cloudflare Access check
+# (AD-6). /api/health is registered on `app` directly and stays open.
+api_router = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 api_router.include_router(tasks.router)
 api_router.include_router(auth.router)
 
@@ -47,7 +51,13 @@ async def startup_event():
         init_db()
     except Exception as e:
         print(f"DB Init failed: {e}")
-    
+
+    # First start on an empty users table: OWNER_EMAIL becomes ADMIN
+    try:
+        seed_owner()
+    except Exception as e:
+        logging.error(f"Owner seeding failed: {e}")
+
     # Start Telegram Listener in background (only if not in Azure Functions)
     # Azure Functions are stateless, so Telegram listener won't persist
     if not os.getenv("FUNCTIONS_WORKER_RUNTIME"):

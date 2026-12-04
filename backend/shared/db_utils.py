@@ -1,6 +1,6 @@
 import os
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, scoped_session
+from sqlalchemy.orm import sessionmaker
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -18,18 +18,12 @@ if DATABASE_URL.startswith("postgresql://"):
 if "sqlite" in DATABASE_URL:
     connect_args = {"check_same_thread": False}
 
-engine = create_engine(DATABASE_URL, connect_args=connect_args)
-SessionLocal = scoped_session(sessionmaker(autocommit=False, autoflush=False, bind=engine))
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def get_db_session():
     """
-    Dependency to get a DB session.
-    Closes the session after use.
+    Create a fresh, isolated DB session.
+    Caller is responsible for closing it in a finally block.
     """
-    session = SessionLocal()
-    try:
-        return session
-    except Exception:
-        session.close()
-        raise
-    # Note: caller is responsible for closing, or use with context manager
+    return SessionLocal()

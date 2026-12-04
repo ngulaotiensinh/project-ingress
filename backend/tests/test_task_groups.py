@@ -64,3 +64,14 @@ def test_tasks_filter_by_group(tg, isolated_app, monkeypatch):  # noqa: F811
     assert sorted(t["title"] for t in team) == ["Task: please review PR 12", "Task: please send the report"]
     assert [t["title"] for t in other] == ["Task: please water the plants"]
     assert len(everything) == 3
+
+
+def test_db_sessions_are_isolated_per_caller(isolated_app):  # noqa: F811
+    _, _, db_utils, _ = isolated_app
+    s1 = db_utils.get_db_session()
+    s2 = db_utils.get_db_session()
+    try:
+        assert s1 is not s2
+    finally:
+        s1.close()
+        s2.close()

@@ -6,8 +6,16 @@ from typing import List, Optional
 import schemas
 import database
 from database import Task, TaskComment, TelegramMessage
-from shared.db_utils import get_db_session as get_db
+from shared.db_utils import get_db_session
 from services.auth_service import validate_user
+
+
+def get_db():
+    session = get_db_session()
+    try:
+        yield session
+    finally:
+        session.close()
 
 router = APIRouter(
     prefix="/tasks",

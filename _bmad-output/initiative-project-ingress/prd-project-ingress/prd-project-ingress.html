@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telegram Task Ingress — Initiative PRD</title>
+<style>
+:root{
+  --bg:#f6f7f9;--surface:#fff;--ink:#16191d;--muted:#5d6670;--line:#e3e6ea;
+  --accent:#2a6fdb;--accent-soft:#e8f0fd;--ok:#1f8a5b;--ok-soft:#e5f4ec;
+  --warn:#b7791f;--warn-soft:#fbf1df;--crit:#c53030;--crit-soft:#fbe7e7;
+  --b1:#c9d6ea;--b2:#7fa4dc;--b3:#2a6fdb;
+  --radius:12px;--shadow:0 1px 2px rgba(0,0,0,.04),0 4px 16px rgba(0,0,0,.04);
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#111418;--surface:#1a1e24;--ink:#e8ebef;--muted:#9aa4af;--line:#2b3139;
+  --accent:#6ea2ff;--accent-soft:#1d2a40;--ok:#4cc38a;--ok-soft:#173327;
+  --warn:#e0a84a;--warn-soft:#352a17;--crit:#f07070;--crit-soft:#3a1d1d;
+  --b1:#2d3d57;--b2:#4b6fa8;--b3:#6ea2ff;--shadow:none;}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--ink)}
+code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--accent-soft);padding:1px 5px;border-radius:5px}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.layout{display:grid;grid-template-columns:240px minmax(0,1fr);max-width:1200px;margin:0 auto}
+nav{position:sticky;top:0;height:100vh;padding:28px 18px;border-right:1px solid var(--line);overflow:auto}
+nav .brand{font-weight:700;font-size:14px;margin-bottom:4px}
+nav .sub{color:var(--muted);font-size:12px;margin-bottom:18px}
+nav a{display:block;padding:6px 10px;border-radius:8px;color:var(--muted);font-size:14px}
+nav a:hover,nav a.active{background:var(--accent-soft);color:var(--accent);text-decoration:none}
+main{padding:32px 40px 80px;min-width:0}
+header.hero{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:28px;box-shadow:var(--shadow)}
+.pill{display:inline-block;font-size:12px;font-weight:600;padding:2px 10px;border-radius:99px;background:var(--ok-soft);color:var(--ok);margin-right:6px}
+.pill.gray{background:var(--accent-soft);color:var(--accent)}
+h1{font-size:28px;line-height:1.25;margin:12px 0 6px}
+.lede{color:var(--muted);margin:0 0 18px;max-width:70ch}
+.hero-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.stat{border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.stat b{display:block;font-size:13px;color:var(--muted);font-weight:600;margin-bottom:2px}
+.vn{margin-top:18px;padding:14px 16px;border-radius:10px;background:var(--accent-soft);font-size:14px}
+.vn b{color:var(--accent)}
+section{margin-top:40px;scroll-margin-top:16px}
+h2{font-size:21px;margin:0 0 14px;display:flex;align-items:center;gap:10px}
+h2 .n{font-size:12px;color:var(--muted);font-weight:600;border:1px solid var(--line);border-radius:6px;padding:1px 7px}
+h3{font-size:16px;margin:0 0 6px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:20px;box-shadow:var(--shadow)}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+ul.tight{margin:0;padding-left:18px}ul.tight li{margin:4px 0}
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);background:var(--bg)}
+tr:last-child td{border-bottom:0}
+.id{font:600 12px ui-monospace,Menlo,monospace;color:var(--accent);white-space:nowrap}
+/* OKR bands */
+.okr{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1.4fr);gap:18px;padding:16px 0;border-top:1px solid var(--line)}
+.okr:first-of-type{border-top:0;padding-top:4px}
+.okr .meta{color:var(--muted);font-size:13px;margin-top:4px}
+.bands{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;align-self:center}
+.band{border-radius:8px;padding:8px 10px;font-size:12px;color:var(--ink)}
+.band strong{display:block;font-size:18px}
+.band.p{background:var(--b1)}.band.g{background:var(--b2);color:#fff}.band.e{background:var(--b3);color:#fff}
+.today{font-size:12px;margin-top:8px;color:var(--crit)}
+/* epics */
+.road{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;counter-reset:step}
+.epic{position:relative;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px;cursor:pointer;transition:border-color .15s,transform .15s;box-shadow:var(--shadow)}
+.epic:hover{border-color:var(--accent);transform:translateY(-1px)}
+.epic.sel{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.epic .order{font-size:12px;font-weight:700;color:var(--muted)}
+.epic.first .order{color:var(--ok)}
+.epic h3{margin-top:4px}
+.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
+.chip{font:600 11px ui-monospace,Menlo,monospace;padding:2px 7px;border-radius:6px;background:var(--accent-soft);color:var(--accent)}
+.chip.kr{background:var(--ok-soft);color:var(--ok)}
+.detail{margin-top:14px}
+.detail .saved{margin-top:12px;padding:12px 14px;border-left:3px solid var(--accent);background:var(--accent-soft);border-radius:0 8px 8px 0;font-size:14px}
+.hint{font-size:13px;color:var(--muted);margin:8px 0 0}
+tr.hl td{background:var(--accent-soft)}
+/* journeys */
+.journey{margin:0 0 14px}
+.steps{display:flex;flex-wrap:wrap;align-items:stretch;gap:6px;margin-top:6px}
+.step{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px;max-width:240px}
+.step .chip{margin-left:4px}
+.arrow{align-self:center;color:var(--muted)}
+.sev{font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;white-space:nowrap}
+.sev.crit{background:var(--crit-soft);color:var(--crit)}.sev.high{background:var(--warn-soft);color:var(--warn)}.sev.acc{background:var(--accent-soft);color:var(--accent)}
+.inv{font-size:16px;padding:16px 18px;border-radius:10px;border:2px solid var(--accent);background:var(--surface)}
+svg text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;fill:var(--ink)}
+svg .box{fill:var(--surface);stroke:var(--line);stroke-width:1.5}
+svg .box.app{stroke:var(--accent);stroke-width:2}
+svg .ln{stroke:var(--muted);stroke-width:1.5;fill:none}
+svg .lbl{font-size:11px;fill:var(--muted)}
+.foot{margin-top:48px;color:var(--muted);font-size:12px}
+@media (max-width:900px){
+  .layout{grid-template-columns:1fr}
+  nav{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:2px;padding:12px}
+  nav .brand,nav .sub{width:100%}
+  main{padding:20px 16px 60px}
+  .hero-grid,.grid2,.road{grid-template-columns:1fr}
+  .okr{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="layout">
+<nav id="nav">
+  <div class="brand">Telegram Task Ingress</div>
+  <div class="sub">Initiative PRD · final · 2026-12-04</div>
+  <a href="#problem">Problem and users</a>
+  <a href="#okrs">OKRs</a>
+  <a href="#scope">Scope and non-goals</a>
+  <a href="#invariants">Invariants</a>
+  <a href="#nouns">Shared nouns and seams</a>
+  <a href="#journeys">Journeys</a>
+  <a href="#epics">Epic map</a>
+  <a href="#caps">Capabilities Matrix</a>
+  <a href="#risks">Deferred decisions and risks</a>
+</nav>
+<main>
+
+<header class="hero">
+  <span class="pill">final</span><span class="pill gray">initiative-project-ingress</span>
+  <h1>Telegram Task Ingress — Initiative PRD</h1>
+  <p class="lede">A personal app that tracks every work item mentioned in the owner's Telegram groups, so the owner knows which tasks exist and how far along each one is.</p>
+  <div class="hero-grid">
+    <div class="stat"><b>Who</b>The owner, for personal use</div>
+    <div class="stat"><b>Runs on</b>Docker on the home PC, behind Cloudflare Tunnel and Access</div>
+    <div class="stat"><b>Build order</b><a href="#E04">E04</a> → <a href="#E01">E01</a> → <a href="#E02">E02</a> → <a href="#E03">E03</a></div>
+  </div>
+  <div class="vn"><b>Tóm tắt:</b> App cá nhân theo dõi mọi đầu việc trong group Telegram. Chạy Docker trên PC ở nhà, đăng nhập qua Cloudflare. App chỉ tự gửi tin vào Saved Messages của anh. Làm E04 (truy cập và hosting) trước, vì đó là lỗ hổng phải đóng trước lần deploy đầu tiên.</div>
+</header>
+
+<section id="problem">
+  <h2>Problem and users</h2>
+  <div class="grid2">
+    <div class="card">
+      <h3>Problem</h3>
+      <p style="margin:0">The owner cannot keep control of the work items that come up in Telegram groups.</p>
+    </div>
+    <div class="card">
+      <h3>What this is</h3>
+      <p style="margin:0">A personal app that tracks that work: every work item mentioned in the groups, whoever assigns it and whoever it is assigned to.</p>
+    </div>
+  </div>
+  <p class="hint">Readers: the owner (sole user) and the coding agents that build the epics. Scale (groups, messages per day) is unknown until the Telegram session works again (<a href="#OQ-3">OQ-3</a>). Inputs: requirement.md, high_level_design.md, the architecture spine, the solution design and the existing code.</p>
+</section>
+
+<section id="okrs">
+  <h2>OKRs</h2>
+  <div class="card">
+    <h3>Objective 1 — The owner knows every task in the groups and how far along it is.</h3>
+    <p class="hint" style="margin-bottom:12px">Bands proposed by John and accepted by the owner 2026-12-04. Three bands per key result: <span class="band p" style="display:inline;padding:1px 6px">Passable</span> floor to ship · <span class="band g" style="display:inline;padding:1px 6px">Good</span> target · <span class="band e" style="display:inline;padding:1px 6px">Excellent</span> stretch.</p>
+
+    <div class="okr" id="OKR-1">
+      <div><span class="id">OKR-1</span> <b>Task recall</b>
+        <div class="meta">Share of real work items in the groups that appear as tasks. Owner compares one day of group messages with the dashboard, weekly. Moved by <a href="#E01">E01</a>, <a href="#E02">E02</a>.</div>
+        <div class="today">Today: unknown; 0 while the session is dead</div></div>
+      <div class="bands"><div class="band p">Passable<strong>80%</strong></div><div class="band g">Good<strong>90%</strong></div><div class="band e">Excellent<strong>97%</strong></div></div>
+    </div>
+    <div class="okr" id="OKR-2">
+      <div><span class="id">OKR-2</span> <b>Task precision</b>
+        <div class="meta">Share of tasks on the dashboard that are real work items. Same weekly sample. Moved by <a href="#E02">E02</a>.</div>
+        <div class="today">Today: unknown</div></div>
+      <div class="bands"><div class="band p">Passable<strong>70%</strong></div><div class="band g">Good<strong>85%</strong></div><div class="band e">Excellent<strong>95%</strong></div></div>
+    </div>
+    <div class="okr" id="OKR-3">
+      <div><span class="id">OKR-3</span> <b>Progress accuracy</b>
+        <div class="meta">Share of open tasks whose status matches reality. Same weekly sample. Moved by <a href="#E02">E02</a>, <a href="#E03">E03</a>.</div>
+        <div class="today">Today: unknown</div></div>
+      <div class="bands"><div class="band p">Passable<strong>70%</strong></div><div class="band g">Good<strong>85%</strong></div><div class="band e">Excellent<strong>95%</strong></div></div>
+    </div>
+    <div class="okr" id="OKR-4">
+      <div><span class="id">OKR-4</span> <b>Outage shown</b>
+        <div class="meta">Time from listener stop or session death to a red banner on the dashboard. Banner timestamp against the last listener heartbeat, read on each outage. Moved by <a href="#E01">E01</a>.</div>
+        <div class="today">Today: never shown (session dead for months)</div></div>
+      <div class="bands"><div class="band p">Passable<strong>15 min</strong></div><div class="band g">Good<strong>5 min</strong></div><div class="band e">Excellent<strong>1 min</strong></div></div>
+    </div>
+  </div>
+  <div class="grid2" style="margin-top:14px">
+    <div class="card"><h3>Progress updates</h3><p style="margin:0">The app infers progress from replies in the group, or the owner updates it on the dashboard. When both change a task, <b>the latest update wins</b>. Two statuses are enough: <code>PENDING</code> and <code>DONE</code>.</p></div>
+    <div class="card"><h3>Counter-metrics</h3><p style="margin:0"><a href="#OKR-2">OKR-2</a> keeps <a href="#OKR-1">OKR-1</a> honest: catching every work item by flooding the dashboard with noise does not count. A monthly OpenAI cost ceiling would also keep OKR-1 honest (<a href="#OQ-4">OQ-4</a>).</p></div>
+  </div>
+</section>
+
+<section id="scope">
+  <h2>Scope and non-goals</h2>
+  <div class="grid2">
+    <div class="card"><h3>In now</h3><ul class="tight">
+      <li><b>Runs on:</b> Docker on the owner's home PC, with PostgreSQL in Docker.</li>
+      <li><b>Login:</b> published on the internet behind Cloudflare Tunnel and Access, replacing Azure Easy Auth. The router forwards no port. Only the owner's email passes. The backend trusts identity only from a verified Cloudflare Access token.</li>
+      <li><b>Dashboard:</b> used in a web browser.</li>
+      <li><b>Downtime:</b> after the PC was off, the app reads the missed messages (backfill).</li>
+    </ul></div>
+    <div class="card"><h3>Later and never</h3><ul class="tight">
+      <li><b>Later:</b> sending a message the owner writes, from the app to a group. Comes in when the owner asks for it.</li>
+      <li><b>Never:</b> the app never sends a message on its own to any Telegram chat except the owner's Saved Messages, where it may post alerts.</li>
+      <li>Beyond that, the app may grow in any direction that meets the owner's needs.</li>
+    </ul></div>
+  </div>
+  <h3 style="margin-top:18px">Change to the existing product</h3>
+  <div class="table-wrap"><table>
+    <tr><th>Stays</th><th>Changes</th><th>Added</th><th>Must not change</th></tr>
+    <tr><td>Telethon listener, OpenAI extraction, <code>messages</code>/<code>tasks</code>/<code>comments</code>/<code>users</code> tables, dashboard code page for Telegram login, <code>ADMIN</code>-only Telegram endpoints</td>
+    <td>Hosting: Azure → Docker on the home PC<br>Identity: Azure Easy Auth headers → Cloudflare Access token<br>Database: Supabase → PostgreSQL in Docker</td>
+    <td>Backfill after downtime; session-death banner; Saved Messages alerts; progress inferred from replies</td>
+    <td>A task always links to its source message (AD-4); replies become comments, not new tasks (AD-4)</td></tr>
+  </table></div>
+  <p class="hint">First release: E04 alone closes the security hole before the first deploy, so it ships first and small.</p>
+</section>
+
+<section id="invariants">
+  <h2>Invariants</h2>
+  <div class="inv" id="INV-1"><span class="id">INV-1</span> <b>No autonomous messages</b><br>IF the owner did not write a message, THEN the app shall not send that message to any Telegram chat except the owner's Saved Messages.</div>
+  <div class="grid2" style="margin-top:14px">
+    <div class="card"><h3>Alerts</h3><ul class="tight">
+      <li>Alerts the app can send go to the owner's Saved Messages.</li>
+      <li>When the Telegram session dies, the dashboard shows a red banner (<a href="#OKR-4">OKR-4</a>).</li>
+      <li>When the PC is off, the site does not load; the owner reads that as the outage signal.</li>
+      <li>No monitor runs outside the PC.</li></ul></div>
+    <div class="card"><h3>Inherited from the architecture spine</h3><ul class="tight">
+      <li>AD-1 Dependency direction · AD-2 Single schema owner</li>
+      <li>AD-4 Ingestion pipeline order · AD-5 AI output is untrusted input</li>
+      <li>AD-7 Secrets never in the repo · AD-8 API shape</li>
+      <li>AD-3 (one listener) and AD-6 (identity) hold in intent; hosting and identity provider change (<a href="#OQ-1">OQ-1</a>).</li></ul></div>
+  </div>
+</section>
+
+<section id="nouns">
+  <h2>Shared nouns and seams</h2>
+  <div class="table-wrap"><table>
+    <tr><th>Noun</th><th>What it is</th><th>Major states</th><th>Record held by</th></tr>
+    <tr><td><b>Target group</b></td><td>A Telegram group the app reads, set in <code>TARGET_GROUPS</code></td><td>configured</td><td>App config (env)</td></tr>
+    <tr><td><b>Message</b></td><td>One raw Telegram message from a target group</td><td>stored</td><td>App database, <code>messages</code></td></tr>
+    <tr><td><b>Task</b></td><td>One work item found in a message, linked to that message</td><td><code>PENDING</code>, <code>DONE</code></td><td>App database, <code>tasks</code></td></tr>
+    <tr><td><b>Comment</b></td><td>A Telegram reply to a captured message, or a note written on the dashboard</td><td>stored</td><td>App database, <code>comments</code></td></tr>
+    <tr><td><b>Telegram session</b></td><td>The login of the owner's Telegram account, a credential file</td><td><code>CONNECTED</code>, <code>CODE_REQUIRED</code>, <code>DISCONNECTED</code></td><td>Session file on the PC</td></tr>
+    <tr><td><b>Read checkpoint</b></td><td>The last message the app read in each target group, used to backfill after downtime</td><td>moves forward</td><td>App database; E01 decides the shape</td></tr>
+    <tr><td><b>User</b></td><td>A person allowed in, with role <code>USER</code> or <code>ADMIN</code>; today only the owner</td><td>whitelisted</td><td>App database, <code>users</code></td></tr>
+  </table></div>
+
+  <div class="grid2" style="margin-top:14px">
+    <div class="card">
+      <h3>Task lifecycle</h3>
+      <svg viewBox="0 0 420 170" width="100%" role="img" aria-label="Task states: extracted to PENDING, PENDING to DONE, DONE back to PENDING">
+        <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+        <circle cx="30" cy="80" r="8" fill="var(--ink)"/>
+        <rect class="box app" x="110" y="58" width="100" height="44" rx="10"/><text x="160" y="85" text-anchor="middle" font-weight="700" font-size="13">PENDING</text>
+        <rect class="box app" x="300" y="58" width="100" height="44" rx="10"/><text x="350" y="85" text-anchor="middle" font-weight="700" font-size="13">DONE</text>
+        <path class="ln" d="M40,80 L108,80" marker-end="url(#ah)"/><text class="lbl" x="74" y="72" text-anchor="middle">extracted</text><text class="lbl" x="74" y="98" text-anchor="middle">(E02)</text>
+        <path class="ln" d="M212,70 C245,40 265,40 298,70" marker-end="url(#ah)"/><text class="lbl" x="255" y="32" text-anchor="middle">reply says done (E02)</text><text class="lbl" x="255" y="46" text-anchor="middle">or owner marks done (E03)</text>
+        <path class="ln" d="M298,92 C265,122 245,122 212,92" marker-end="url(#ah)"/><text class="lbl" x="255" y="134" text-anchor="middle">later reply or owner reopens</text><text class="lbl" x="255" y="148" text-anchor="middle">latest update wins</text>
+      </svg>
+    </div>
+    <div class="card">
+      <h3>Seams</h3>
+      <svg viewBox="0 0 420 220" width="100%" role="img" aria-label="Systems around the app: Telegram, OpenAI, PostgreSQL, Cloudflare and the owner's browser">
+        <defs><marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+        <rect class="box app" x="150" y="85" width="120" height="50" rx="10"/><text x="210" y="106" text-anchor="middle" font-weight="700" font-size="12">App in Docker</text><text x="210" y="122" text-anchor="middle" font-size="11">home PC</text>
+        <rect class="box" x="10" y="10" width="110" height="40" rx="8"/><text x="65" y="35" text-anchor="middle" font-size="12">Telegram</text>
+        <rect class="box" x="300" y="10" width="110" height="40" rx="8"/><text x="355" y="35" text-anchor="middle" font-size="12">OpenAI</text>
+        <rect class="box" x="300" y="170" width="110" height="40" rx="8"/><text x="355" y="195" text-anchor="middle" font-size="12">PostgreSQL</text>
+        <rect class="box" x="10" y="170" width="110" height="40" rx="8"/><text x="65" y="188" text-anchor="middle" font-size="11">Cloudflare</text><text x="65" y="202" text-anchor="middle" font-size="11">Access + Tunnel</text>
+        <path class="ln" d="M100,50 L175,85" marker-end="url(#ah2)"/><text class="lbl" x="58" y="74">messages in</text>
+        <path class="ln" d="M195,85 L124,32" marker-end="url(#ah2)" stroke-dasharray="4 3"/><text class="lbl" x="136" y="22">alerts → Saved Messages</text>
+        <path class="ln" d="M265,85 L320,52" marker-end="url(#ah2)" marker-start="url(#ah2)"/><text class="lbl" x="298" y="78">text ⇄ task JSON</text>
+        <path class="ln" d="M265,135 L320,170" marker-end="url(#ah2)" marker-start="url(#ah2)"/><text class="lbl" x="300" y="148">all records</text>
+        <path class="ln" d="M100,170 L165,135" marker-end="url(#ah2)"/><text class="lbl" x="20" y="140">request +</text><text class="lbl" x="20" y="153">identity token</text>
+      </svg>
+      <p class="hint">Telegram owned by Telegram · OpenAI by OpenAI · Cloudflare configured by the owner · PostgreSQL run by the owner in Docker.</p>
+    </div>
+  </div>
+</section>
+
+<section id="journeys">
+  <h2>Journeys</h2>
+  <div class="card">
+    <div class="journey" id="UJ-1"><span class="id">UJ-1</span> <b>A task appears</b>
+      <div class="steps"><span class="step">Someone posts a work item in a target group</span><span class="arrow">→</span><span class="step">App stores the message<span class="chip">E01</span></span><span class="arrow">→</span><span class="step">App extracts the task<span class="chip">E02</span></span><span class="arrow">→</span><span class="step">Owner sees it on the dashboard<span class="chip">E03</span></span></div></div>
+    <div class="journey" id="UJ-2"><span class="id">UJ-2</span> <b>Progress moves</b>
+      <div class="steps"><span class="step">Someone replies "done"</span><span class="arrow">→</span><span class="step">App stores the reply as a comment and sets <code>DONE</code><span class="chip">E02</span></span><span class="arrow">or</span><span class="step">Owner changes the status<span class="chip">E03</span></span><span class="arrow">→</span><span class="step">Latest update wins</span></div></div>
+    <div class="journey" id="UJ-3"><span class="id">UJ-3</span> <b>The app recovers</b>
+      <div class="steps"><span class="step">Session died, or the PC was off</span><span class="arrow">→</span><span class="step">Red banner, or the site does not load<span class="chip">E01</span></span><span class="arrow">→</span><span class="step">Owner logs in to Telegram from the dashboard<span class="chip">E01</span></span><span class="arrow">→</span><span class="step">App reads the missed messages<span class="chip">E01</span></span></div></div>
+    <div class="journey" id="UJ-4" style="margin:0"><span class="id">UJ-4</span> <b>The owner gets in</b>
+      <div class="steps"><span class="step">Owner opens the site</span><span class="arrow">→</span><span class="step">Cloudflare Access checks the owner's email<span class="chip">E04</span></span><span class="arrow">→</span><span class="step">Dashboard opens</span></div></div>
+  </div>
+</section>
+
+<section id="epics">
+  <h2>Epic map</h2>
+  <p class="hint" style="margin:0 0 12px">Agreed with the owner 2026-12-04. Click an epic to see its detail and highlight its capabilities below.</p>
+  <div class="road" id="road">
+    <div class="epic first sel" data-e="E04" id="E04"><div class="order">① FIRST</div><h3>E04 · Personal access and hosting</h3><div class="chips"><span class="chip">CAP-7</span><span class="chip">CAP-8</span><span class="chip kr">OKR-4</span></div></div>
+    <div class="epic" data-e="E01" id="E01"><div class="order">② NEXT</div><h3>E01 · Reliable ingestion</h3><div class="chips"><span class="chip">CAP-1</span><span class="chip">CAP-2</span><span class="chip">CAP-3</span><span class="chip kr">OKR-1</span><span class="chip kr">OKR-4</span></div></div>
+    <div class="epic" data-e="E02" id="E02"><div class="order">③</div><h3>E02 · Complete task extraction</h3><div class="chips"><span class="chip">CAP-4</span><span class="chip">CAP-5</span><span class="chip kr">OKR-1</span><span class="chip kr">OKR-2</span><span class="chip kr">OKR-3</span></div></div>
+    <div class="epic" data-e="E03" id="E03"><div class="order">④</div><h3>E03 · Task tracking dashboard</h3><div class="chips"><span class="chip">CAP-6</span><span class="chip kr">OKR-3</span></div></div>
+  </div>
+  <div class="card detail" id="detail"></div>
+  <p class="hint">Why this order: E04 first, because with a forwarded port and no Azure in front any caller could act as <code>ADMIN</code>; the app is not deployed yet, and E04 must land before the first deploy. Then E01, because E02 and E03 have nothing to show until the app reads messages again.</p>
+</section>
+
+<section id="caps">
+  <h2>Capabilities Matrix</h2>
+  <div class="table-wrap"><table id="captable">
+    <tr><th>ID</th><th>Capability</th><th>Owning epic</th><th>OKRs moved</th></tr>
+    <tr data-e="E01"><td class="id">CAP-1</td><td><b>Group capture:</b> store every message from the target groups</td><td>E01</td><td>OKR-1</td></tr>
+    <tr data-e="E01"><td class="id">CAP-2</td><td><b>Backfill:</b> read the messages missed while the PC was off</td><td>E01</td><td>OKR-1</td></tr>
+    <tr data-e="E01"><td class="id">CAP-3</td><td><b>Session health:</b> red banner, Saved Messages alerts, re-login from the dashboard</td><td>E01</td><td>OKR-4</td></tr>
+    <tr data-e="E02"><td class="id">CAP-4</td><td><b>Task extraction:</b> every work item becomes a validated task linked to its message</td><td>E02</td><td>OKR-1, OKR-2</td></tr>
+    <tr data-e="E02"><td class="id">CAP-5</td><td><b>Progress inference:</b> replies set the task status; latest update wins</td><td>E02</td><td>OKR-3</td></tr>
+    <tr data-e="E03"><td class="id">CAP-6</td><td><b>Task tracking:</b> list, filter, change status, comment on the dashboard</td><td>E03</td><td>OKR-3</td></tr>
+    <tr data-e="E04"><td class="id">CAP-7</td><td><b>Personal access:</b> Cloudflare Tunnel and Access, verified identity token</td><td>E04</td><td>—</td></tr>
+    <tr data-e="E04"><td class="id">CAP-8</td><td><b>Self-hosting:</b> Docker on the home PC with PostgreSQL; Azure leftovers removed</td><td>E04</td><td>OKR-4</td></tr>
+  </table></div>
+</section>
+
+<section id="risks">
+  <h2>Deferred decisions and risks</h2>
+  <div class="table-wrap"><table>
+    <tr><th>ID</th><th>Decision or question</th><th>Owner</th><th>Needed by</th></tr>
+    <tr id="OQ-1"><td class="id">OQ-1</td><td><b>Spine update:</b> change AD-3 (hosting) and AD-6 (identity) to Docker on the home PC and Cloudflare Access</td><td>Architect</td><td>Before E04 starts</td></tr>
+    <tr id="OQ-2"><td class="id">OQ-2</td><td><b>Backups:</b> how PostgreSQL and the Telegram session are backed up</td><td>Owner</td><td>Before E01 ships</td></tr>
+    <tr id="OQ-3"><td class="id">OQ-3</td><td><b>Scale:</b> number of target groups and messages per day</td><td>Owner, after the Telegram login works again</td><td>Before E02 starts</td></tr>
+    <tr id="OQ-4"><td class="id">OQ-4</td><td><b>AI cost ceiling:</b> monthly OpenAI cost the owner accepts</td><td>Owner</td><td>Before E02 ships</td></tr>
+    <tr id="OQ-5"><td class="id">OQ-5</td><td><b>Comment author:</b> comments record no author today</td><td>E03</td><td>During E03</td></tr>
+  </table></div>
+  <div class="table-wrap" style="margin-top:14px"><table>
+    <tr><th></th><th>Risk</th><th>What is being done</th></tr>
+    <tr><td><span class="sev crit">Critical</span></td><td>The backend takes identity from the <code>X-MS-CLIENT-PRINCIPAL-NAME</code> header. With a forwarded port and no Azure in front, any caller could pose as <code>ADMIN</code>.</td><td>Not deployed yet (owner, 2026-12-04); E04 goes first and lands before the first deploy</td></tr>
+    <tr><td><span class="sev high">High</span></td><td>Both Telegram session files are no longer authorized, so no messages are captured, and nothing told the owner.</td><td>Owner logs in again; E01 adds the banner</td></tr>
+    <tr><td><span class="sev high">High</span></td><td>The database and the session live only on the home PC; a disk failure loses every task.</td><td><a href="#OQ-2">OQ-2</a></td></tr>
+    <tr><td><span class="sev acc">Accepted</span></td><td>Saved Messages alerts come from the owner's own account, so Telegram may not ring the phone.</td><td>Accepted by the owner; the dashboard banner covers session death</td></tr>
+  </table></div>
+</section>
+
+<p class="foot">View of <code>prd-project-ingress.md</code> (canonical record). Template: Initiative PRD 1.5.0. Sources: requirement.md, high_level_design.md, initiative envelope, architecture spine, solution design, codebase on main at 67ef3b0.</p>
+</main>
+</div>
+
+<script>
+const EPICS={
+ E04:{name:"Personal access and hosting",needs:"Needs the spine update (OQ-1).",
+  delivers:"For the owner: the app and PostgreSQL run in Docker on the home PC, reached only through Cloudflare Tunnel and Access.",
+  check:"A request with a forged identity header and no Cloudflare token gets 401; no router port is open.",
+  saved:["The app runs in Docker on the owner's PC; PostgreSQL also runs in Docker.","The owner chose Cloudflare over Tailscale and over a login built into the app."]},
+ E01:{name:"Reliable ingestion",needs:"Needs E04 (hosting and access).",
+  delivers:"For the owner: the listener stores every message from the target groups while the PC runs, and catches up after downtime.",
+  check:"Turn the PC off, post in a group, turn the PC on; the message is stored. Kill the session; the banner shows within 15 minutes.",
+  saved:["When the PC was off, the app reads the missed messages when it starts again.","The owner could not enter the Telegram login code from the phone; logging in again must not need the terminal.","Alerts go to the owner's Saved Messages; a dead session shows a red banner on the dashboard."]},
+ E02:{name:"Complete task extraction",needs:"Needs E01 (stored messages).",
+  delivers:"For the owner: every work item mentioned in the groups becomes a task linked to its message, and replies move its status.",
+  check:"The weekly sample reaches at least Passable on OKR-1, OKR-2 and OKR-3.",
+  saved:["Track every work item in the groups, whoever assigns it and whoever it is assigned to.","Progress comes from replies (\"xong rồi\"); the latest update wins over the owner's."]},
+ E03:{name:"Task tracking dashboard",needs:"Needs E02 (tasks) and E04 (login).",
+  delivers:"For the owner: one web page to see, filter, close, reopen and comment on tasks.",
+  check:"The owner closes a task in the browser, and the status holds until a later reply changes it.",
+  saved:["The owner uses the dashboard in a web browser."]}
+};
+function esc(s){return s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}
+function show(id){
+  const e=EPICS[id];
+  document.querySelectorAll('.epic').forEach(el=>el.classList.toggle('sel',el.dataset.e===id));
+  document.querySelectorAll('#captable tr[data-e]').forEach(r=>r.classList.toggle('hl',r.dataset.e===id));
+  document.getElementById('detail').innerHTML=
+    `<h3>${id}: ${esc(e.name)}</h3><ul class="tight"><li><b>Delivers:</b> ${esc(e.delivers)}</li><li><b>Check when done:</b> ${esc(e.check)}</li><li>${esc(e.needs)}</li></ul>`+
+    `<div class="saved"><b>Saved for this epic</b><ul class="tight">${e.saved.map(s=>`<li>${esc(s)}</li>`).join('')}</ul></div>`;
+}
+document.querySelectorAll('.epic').forEach(el=>el.addEventListener('click',()=>show(el.dataset.e)));
+show('E04');
+const links=[...document.querySelectorAll('nav a')];
+const obs=new IntersectionObserver(es=>es.forEach(en=>{if(en.isIntersecting){links.forEach(a=>a.classList.toggle('active',a.getAttribute('href')==='#'+en.target.id))}}),{rootMargin:'-20% 0px -70% 0px'});
+document.querySelectorAll('main section').forEach(s=>obs.observe(s));
+</script>
+</body>
+</html>

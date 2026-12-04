@@ -56,5 +56,5 @@ The owner finds every real work item from the groups as a task with the right st
 
 - Saved from the PRD: track every work item in the groups, whoever assigns it and whoever it is assigned to.
 - Saved from the PRD: progress comes from replies ("xong rồi"); the latest update wins over the owner's.
-- Open question: number of target groups and messages per day (PRD OQ-3). Owner: the user, after the Telegram login works; before this epic starts.
+- Saved from the owner (2026-12-04): volume is about 260 messages a day across 70 active groups (PRD OQ-3); size the OpenAI spend cap from it.
 - Open question: monthly OpenAI cost ceiling (PRD OQ-4). Owner: the user; before this epic ships.

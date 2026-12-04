@@ -6,7 +6,7 @@ table (AD-6).
 
 ## Run the tests
 
-From the repo root, one command, no Telegram, OpenAI or Cloudflare access needed:
+From the repo root, one command, no Telegram, Gemini or Cloudflare access needed:
 
 ```bash
 uv run --python 3.11 --with-requirements backend/requirements.txt pytest backend/tests

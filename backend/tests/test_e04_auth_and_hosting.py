@@ -26,11 +26,11 @@ if str(BACKEND_DIR) not in sys.path:
 
 @pytest.fixture
 def isolated_app(tmp_path, monkeypatch):
-    """Build an isolated app + SQLite DB per test without Telegram/OpenAI/Cloudflare."""
+    """Build an isolated app + SQLite DB per test without Telegram/Gemini/Cloudflare."""
     db_file = tmp_path / "test.db"
     monkeypatch.setenv("DB_URL", f"sqlite:///{db_file.as_posix()}")
     monkeypatch.setenv("DISABLE_TELEGRAM_LISTENER", "true")
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
     # Reload modules bound to DATABASE_URL / CORS at import time
     import shared.db_utils as db_utils

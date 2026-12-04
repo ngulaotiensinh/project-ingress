@@ -82,7 +82,8 @@ export function useAuth() {
         error,
         isLoggedIn: !!user,
         isTelegramConnected: telegramStatus?.connected === true,
-        needsTelegramCode: telegramStatus?.status === 'CODE_REQUIRED',
+        // Only ADMINs may submit the code; the backend decides from the DB role.
+        needsTelegramCode: telegramStatus?.status === 'CODE_REQUIRED' && telegramStatus?.can_submit_code === true,
         refreshAuth,
         refreshTelegramStatus,
         logout

@@ -14,10 +14,11 @@ API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 PHONE = os.getenv("PHONE_NUMBER")
 
-# Use a writable directory for session file on Azure Functions
-session_path = 'anon'
-if os.getenv("FUNCTIONS_WORKER_RUNTIME"):
-    session_path = '/tmp/anon'
+# Persist Telegram session file on configurable path (named Docker volume in production)
+session_path = os.getenv("TELEGRAM_SESSION_PATH", "anon").strip() or "anon"
+session_dir = os.path.dirname(session_path)
+if session_dir:
+    os.makedirs(session_dir, exist_ok=True)
 
 client = None
 

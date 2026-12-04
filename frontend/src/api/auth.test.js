@@ -1,10 +1,11 @@
-// E04-REQ-09: logout ends the Cloudflare Access session on the built dashboard.
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+// E04-REQ-09: logout ends the Cloudflare Access session off localhost.
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-function fakeBrowser() {
+function fakeBrowser(hostname) {
     const store = new Map([['dev_user', 'owner@example.com']])
+    const origin = hostname === 'localhost' ? 'http://localhost:5173' : `https://${hostname}`
     return {
-        location: { hostname: 'ingress.example.com', origin: 'https://ingress.example.com', href: 'https://ingress.example.com/', reload: vi.fn() },
+        location: { hostname, origin, href: `${origin}/`, reload: vi.fn() },
         localStorage: {
             getItem: (k) => (store.has(k) ? store.get(k) : null),
             setItem: (k, v) => store.set(k, String(v)),
@@ -22,19 +23,18 @@ async function loadLogout() {
 describe('logout', () => {
     let browser
 
-    beforeEach(() => {
-        browser = fakeBrowser()
+    function useBrowser(hostname) {
+        browser = fakeBrowser(hostname)
         vi.stubGlobal('window', browser)
         vi.stubGlobal('localStorage', browser.localStorage)
-    })
+    }
 
     afterEach(() => {
         vi.unstubAllGlobals()
-        vi.unstubAllEnvs()
     })
 
-    it('sends the built dashboard to the Cloudflare Access logout path', async () => {
-        vi.stubEnv('DEV', false)
+    it('sends the Cloudflare-hosted dashboard to the Access logout path', async () => {
+        useBrowser('ingress.example.com')
         const logout = await loadLogout()
 
         await logout()
@@ -44,14 +44,15 @@ describe('logout', () => {
         expect(browser.localStorage.getItem('dev_user')).toBeNull()
     })
 
-    it('only reloads under the Vite dev server', async () => {
-        vi.stubEnv('DEV', true)
+    it.each(['localhost', '127.0.0.1'])('only reloads on %s', async (hostname) => {
+        useBrowser(hostname)
         const logout = await loadLogout()
+        const before = browser.location.href
 
         await logout()
 
         expect(browser.location.reload).toHaveBeenCalledOnce()
-        expect(browser.location.href).toBe('https://ingress.example.com/')
+        expect(browser.location.href).toBe(before)
         expect(browser.localStorage.getItem('dev_user')).toBeNull()
     })
 })

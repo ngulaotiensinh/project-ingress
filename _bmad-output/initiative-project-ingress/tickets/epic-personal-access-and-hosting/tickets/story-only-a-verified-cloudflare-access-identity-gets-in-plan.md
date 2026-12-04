@@ -80,6 +80,8 @@ context:
 - `iss` is also in the required claims; `CF_ACCESS_TEAM_DOMAIN` tolerates a leading `https://` and a trailing slash.
 - Tests also refuse outbound sockets (autouse guard in `conftest.py`) so "no network" is enforced, not assumed.
 
+- 2026-12-04, merge with `main` (`cc5240a`, story 1.2 self-hosting): `main` carried its own Cloudflare Access implementation. The owner chose to keep `main`'s (`services/auth_service.py` with `httpx` key download and the `CF_Authorization` cookie fallback, `require_user` in `routers/auth.py`, `database.seed_owner_user`, hostname-based local check in `auth.js`) and port this story's review hardening onto it: 60 s clock-skew leeway, lowercase team domain, at most one forced key refresh per 60 s, key-fetch failure and missing config logged as errors, a token (valid or not) always beating `X-Dev-User`, `cryptography` pinned. This story's tests were rewritten onto `main`'s fixtures as `backend/tests/test_auth_hardening.py`; `backend/tests/conftest.py` keeps only the no-network guard; `requirements-dev.txt` is gone because `main` pins pytest in `requirements.txt`.
+
 ## Plan Change Log
 
 ## Review Triage Log
@@ -106,9 +108,9 @@ context:
 ## Verification
 
 **Commands:**
-- `uv run --python 3.11 --with-requirements backend/requirements-dev.txt pytest backend/tests` -- expected: all pass, no network calls.
+- `uv run --python 3.11 --with-requirements backend/requirements.txt pytest backend/tests` -- expected: all pass, no network calls.
 - `cd frontend && npm run build` -- expected: build succeeds.
-- `cd frontend && npm test` -- expected: both logout tests pass (E04-REQ-09).
+- `cd frontend && npm test` -- expected: the logout tests pass (E04-REQ-09).
 
 **Manual checks (if no CLI):**
 - E04-REQ-09: in the built dashboard, logout sends the browser to `/cdn-cgi/access/logout`; with `npm run dev` it reloads to the landing page.

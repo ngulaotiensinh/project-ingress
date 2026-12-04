@@ -1,27 +1,42 @@
-# Use an official Python runtime as a parent image
+# Stage 1: Build React SPA
+FROM node:20-alpine AS frontend-build
+
+WORKDIR /frontend
+
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+
+COPY frontend/ .
+RUN npm run build
+
+# Stage 2: Python FastAPI + Telethon listener + built SPA
 FROM python:3.11-slim
 
-# Set work directory
 WORKDIR /app
 
-# Install system dependencies
-# libpq-dev and gcc are needed for psycopg2 (Postgres driver)
-RUN apt-get update && apt-get install -y \
+# Install system dependencies for psycopg2/cryptography build fallbacks
+RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq-dev \
     gcc \
     && rm -rf /var/lib/apt/lists/*
 
-# Install python dependencies
-COPY requirements.txt .
+# Install Python dependencies
+COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-RUN pip install --no-cache-dir psycopg2-binary uvicorn gunicorn
 
-# Copy project files
-COPY . .
+# Copy backend source
+COPY backend/ .
 
-# Expose port (default for App Service is 8000 or 80 usually, we use 8000)
+# Copy built frontend into FastAPI static directory (AD-13, E04-REQ-12)
+COPY --from=frontend-build /frontend/dist ./static
+
+# Persistent directory for Telethon session file (AD-3, E04-REQ-15)
+RUN mkdir -p /app/data
+
 EXPOSE 8000
 
-# Run the application
-# Use shell form to allow variable expansion if needed, but array form is safer.
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)" || exit 1
+
+# Single Uvicorn worker required by AD-3 / E04-REQ-14 (one stateful Telethon listener)
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

@@ -1,12 +1,24 @@
 from openai import AsyncOpenAI
+import logging
 import os
 import json
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
 
 load_dotenv()
 
-client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+_client: Optional[AsyncOpenAI] = None
+
+
+def _get_openai_client() -> Optional[AsyncOpenAI]:
+    """Lazily create AsyncOpenAI so missing OPENAI_API_KEY does not crash startup."""
+    global _client
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        return None
+    if _client is None:
+        _client = AsyncOpenAI(api_key=api_key)
+    return _client
 
 SYSTEM_PROMPT = """
 You are an intelligent project manager assistant. Your PRIMARY GOAL is to filter out noise and only extract LEGITIMATE TASKS from chat messages.
@@ -43,6 +55,11 @@ If no strict tasks found, return {"tasks": []}.
 """
 
 async def extract_tasks(text: str) -> List[Dict[str, Any]]:
+    client = _get_openai_client()
+    if client is None:
+        logging.warning("OPENAI_API_KEY is not configured; skipping task extraction.")
+        return []
+
     try:
         response = await client.chat.completions.create(
             model="gpt-3.5-turbo-1106",

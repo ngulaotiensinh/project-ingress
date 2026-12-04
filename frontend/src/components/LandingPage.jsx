@@ -1,13 +1,12 @@
 import { useState } from 'react'
 import { MessageSquare, Zap, Shield, ArrowRight } from 'lucide-react'
-import { getLoginUrl, setDevUser } from '../api/auth'
+import { canUseLocalDevLogin, setDevUser } from '../api/auth'
 
-export default function LandingPage({ error, onDevLogin }) {
+export default function LandingPage({ error }) {
     const [devEmail, setDevEmail] = useState('')
     const [showDevLogin, setShowDevLogin] = useState(false)
 
-    const loginUrl = getLoginUrl()
-    const isLocalDev = !loginUrl
+    const isLocalDev = canUseLocalDevLogin()
 
     const handleDevLogin = (e) => {
         e.preventDefault()
@@ -41,21 +40,11 @@ export default function LandingPage({ error, onDevLogin }) {
                         </div>
                     )}
 
-                    {/* Azure Login Button */}
-                    {loginUrl && (
-                        <a
-                            href={loginUrl}
-                            className="inline-flex items-center gap-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white px-8 py-4 rounded-xl text-lg font-semibold shadow-lg hover:shadow-xl transform hover:-translate-y-0.5 transition-all"
-                        >
-                            <svg className="w-6 h-6" viewBox="0 0 21 21" fill="none">
-                                <rect x="1" y="1" width="9" height="9" fill="#f25022" />
-                                <rect x="11" y="1" width="9" height="9" fill="#7fba00" />
-                                <rect x="1" y="11" width="9" height="9" fill="#00a4ef" />
-                                <rect x="11" y="11" width="9" height="9" fill="#ffb900" />
-                            </svg>
-                            Sign in with Microsoft
-                            <ArrowRight className="w-5 h-5" />
-                        </a>
+                    {/* Cloudflare Access Info (non-localhost) */}
+                    {!isLocalDev && (
+                        <div className="max-w-md mx-auto bg-white p-6 rounded-xl shadow-sm border border-gray-200 text-gray-600 text-sm">
+                            Access is protected by Cloudflare Access. Ensure your email is whitelisted in the <code>users</code> table and refresh the page.
+                        </div>
                     )}
 
                     {/* Local Dev Login */}
@@ -128,7 +117,7 @@ export default function LandingPage({ error, onDevLogin }) {
                             Secure & Private
                         </h3>
                         <p className="text-gray-600">
-                            Enterprise-grade security with Microsoft authentication. Your data stays protected.
+                            Protected by Cloudflare Access and database user whitelisting.
                         </p>
                     </div>
                 </div>

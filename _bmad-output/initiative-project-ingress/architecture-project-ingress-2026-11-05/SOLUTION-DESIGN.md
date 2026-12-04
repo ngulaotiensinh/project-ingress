@@ -1,15 +1,15 @@
 # Solution Design — Telegram Task Ingress
 
-Audience: team and stakeholders. Binding rules are in `architecture-project-ingress-2026-11-05.md` (AD-1..AD-8).
+Audience: the owner and the coding agents. Binding rules are in `architecture-project-ingress-2026-11-05.md` (AD-1..AD-13). Product decisions are in the [Initiative PRD](../prd-project-ingress/prd-project-ingress.md). Updated 2026-12-04 for self-hosting.
 
 ## 1. Business
-- **Problem:** tasks assigned in Telegram groups get lost in the chat flow.
-- **Solution:** the system reads group messages, uses an LLM to keep only real task assignments, and shows them on a web dashboard with status and comments.
-- **Users:** whitelisted internal users (`USER`, `ADMIN`).
+- **Problem:** the owner loses track of work items assigned in Telegram groups.
+- **Solution:** the system reads group messages, uses an LLM to keep every real work item, infers progress from replies, and shows the tasks on a web dashboard with status and comments.
+- **Users:** the owner, for personal use; the `users` whitelist keeps roles `USER` and `ADMIN`.
 
 ## 2. Model
-- `messages` (raw Telegram message) → `tasks` (0..n per message). `comments` come from Telegram replies or from the dashboard. `users` is the access whitelist.
-- Task states: `PENDING` → `DONE`.
+- `messages` (raw Telegram message, unique per chat and message id) → `tasks` (0..n per message). `comments` come from Telegram replies or from the dashboard. `users` is the access whitelist. A read checkpoint per target group drives backfill.
+- Task states: `PENDING` ⇄ `DONE`; the change with the latest event time wins (AD-11).
 
 ## 3. Architecture
 
@@ -18,15 +18,18 @@ sequenceDiagram
   participant TG as Telegram
   participant L as Listener (Telethon)
   participant AI as OpenAI
-  participant DB as Postgres
-  participant UI as Dashboard
+  participant DB as PostgreSQL
+  participant UI as Dashboard (via Cloudflare)
+  Note over L: on start: backfill each group after its checkpoint
   TG->>L: NewMessage
-  L->>DB: save message
+  L->>DB: save message (skip duplicate)
   alt reply to a known message
     L->>DB: save comment
+    L->>AI: infer progress
+    L->>DB: set status if event is newer
   else new message
     L->>AI: extract_tasks(text)
-    AI-->>L: tasks JSON
+    AI-->>L: tasks JSON (validated)
     L->>DB: save tasks
   end
   UI->>DB: GET /api/tasks (via API)
@@ -34,25 +37,29 @@ sequenceDiagram
 
 | Component | Hosting | Notes |
 | --- | --- | --- |
-| React SPA | Azure Static Web Apps | Easy Auth (AAD) |
-| FastAPI + listener | Azure App Service (Linux) | One instance only (AD-3) |
-| DB | Supabase Postgres | SQLite for local dev |
+| React SPA | Served by the backend container | Same origin as `/api` (AD-13) |
+| FastAPI + listener | Docker on the owner's home PC | One process, one worker (AD-3); no published port |
+| cloudflared | Docker on the owner's home PC | Only route in; Cloudflare Access in front (AD-6) |
+| DB | PostgreSQL in Docker | Named volume; SQLite for local dev |
 
 ## 4. Risks and decisions
 
 | # | Risk | Severity | Action |
 | --- | --- | --- | --- |
-| 1 | Live secrets (OpenAI key, DB password, Telegram `API_HASH`, phone number) are in `.env` and `deploy_code.sh` | **Critical** | Rotate all of them. Move to App Settings or Key Vault. Add `.gitignore` before any `git init` |
-| 2 | `X-Dev-User` header accepted in every environment, so anyone can impersonate any whitelisted email | **Critical** | Gate on `ENV=local` (AD-6) |
-| 3 | `anon.session` (Telegram account credential) is in the project tree and in the deploy zip | High | Store it on persistent storage outside the repo. Exclude it from the zip |
-| 4 | App Service F1 free tier idles the app, so the listener stops | High | Use a Basic or higher plan with Always On, or a container worker |
-| 5 | Azure Functions legacy files (`function_app.py`, `host.json`, env branches) remain | Medium | Delete them. App Service is the only target |
-| 6 | No migrations, no message dedup, `print` logging, no real tests | Medium | See Deferred in the spine |
-| 7 | `status` and `due_date` are unvalidated strings; the `PUT /status` endpoint accepts any value | Medium | AD-8 |
-| 8 | Telegram 2FA is unsupported (accepted); the ingestion account must have 2FA off | Accepted | The session file is therefore high-value (see #3) |
+| 1 | Without Azure in front, the `X-MS-CLIENT-PRINCIPAL-NAME` header can be forged, so any caller can pose as `ADMIN` | **Critical** | AD-6: verify the Cloudflare Access token; E04 lands before the first deploy |
+| 2 | Live secrets were in `.env` and `deploy_code.sh` | **Critical** | Rotate them; keep secrets in the env file outside git (AD-7); delete the Azure deploy scripts (AD-3) |
+| 3 | `Dockerfile` runs `COPY . .` with no `.dockerignore`, so `anon.session`, `local.settings.json` and `tasks.db` enter the image | High | AD-7: add `.dockerignore`; session on a named volume (AD-3) |
+| 4 | Both Telegram session files are no longer authorized; nothing captured, nothing reported | High | Owner logs in again; AD-12 banner |
+| 5 | The PC is off for hours, so messages are missed | Medium | AD-10 backfill from the read checkpoint |
+| 6 | Session and database live only on the home PC | Medium | Owner decides backups (PRD OQ-2) |
+| 7 | Azure Functions leftovers (`function_app.py`, `host.json`, env branches) remain | Medium | Delete them (AD-3, E04) |
+| 8 | No migrations, `print` logging, no real tests | Medium | See Deferred in the spine |
+| 9 | `status` and `due_date` are unvalidated strings | Medium | AD-8 |
+| 10 | Telegram 2FA is unsupported (accepted); the ingestion account must have 2FA off | Accepted | The session file is a credential (AD-7) |
+| — | `X-Dev-User` accepted in every environment | Fixed | Gated on `ENV=local` (merged in PR #1) |
 
-## 5. Assumptions (to confirm)
-- A single group of users, with low message volume.
-- Azure App Service is the only target (confirmed). Azure Functions is no longer used.
+## 5. Assumptions
+- One owner, low message volume.
+- Docker Compose on the home PC is the only target (confirmed 2026-12-04). Azure is no longer used.
 - Telegram 2FA is not supported (confirmed).
-- Package versions come from the lock/pin files and were not re-verified against the web.
+- Package versions come from the pin files and were not re-verified against the web.

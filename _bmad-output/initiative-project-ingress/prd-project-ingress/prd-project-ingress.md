@@ -2,7 +2,7 @@
 title: "Telegram Task Ingress — Initiative PRD"
 template: prd
 label: "Initiative PRD"
-version: 1.5.0
+version: 1.6.0
 status: final
 created: "2026-12-04"
 updated: "2026-12-04"
@@ -36,7 +36,7 @@ Reader: the owner (sole user) and the coding agents that build the epics. Inputs
 - **Problem:** The owner cannot keep control of the work items that come up in Telegram groups.
 - **What this is:** A personal app that tracks that work. It tracks every work item mentioned in the groups, whoever assigns it and whoever it is assigned to.
 - **Who it serves:** The owner, for personal use.
-- **Scale:** unknown until the Telegram session works again (OQ-3).
+- **Scale:** the owner is in 217 groups; 70 were active in the last 30 days, with about 260 messages a day (counted 2026-12-04). The app reads every group, never private or bot chats (OQ-3).
 
 ## OKRs
 
@@ -86,7 +86,7 @@ INV-1 is the only invariant the owner adds. Inherited from the [architecture spi
 
 | Noun | What it is | Major states | Record held by |
 |---|---|---|---|
-| **Target group** | A Telegram group the app reads, set in `TARGET_GROUPS` | configured | App config (env) |
+| **Target group** | Any Telegram group the owner is in, including groups joined later; never a private or bot chat | joined, left | Telegram (owner's account) |
 | **Message** | One raw Telegram message from a target group | stored | App database, `messages` |
 | **Task** | One work item found in a message, linked to that message | `PENDING`, `DONE` | App database, `tasks` |
 | **Comment** | A Telegram reply to a captured message, or a note written on the dashboard | stored | App database, `comments` |
@@ -198,7 +198,7 @@ Saved for this epic:
 |---|---|---|---|
 | OQ-1 | **Spine update:** change AD-3 (hosting) and AD-6 (identity) to Docker on the home PC and Cloudflare Access | Architect (`bmad-agent-architect`) | Before E04 starts |
 | OQ-2 | **Backups:** how PostgreSQL and the Telegram session are backed up | Owner | Before E01 ships |
-| OQ-3 | **Scale:** number of target groups and messages per day | Owner, after the Telegram login works again | Before E02 starts |
+| OQ-3 | **Scale:** settled 2026-12-04: read every group (217; 70 active, about 260 messages a day), never private or bot chats | Owner | Settled |
 | OQ-4 | **AI cost ceiling:** monthly OpenAI cost the owner accepts | Owner | Before E02 ships |
 | OQ-5 | **Comment author:** comments record no author today | E03 | During E03 |
 
@@ -207,6 +207,7 @@ Risks:
 | Risk | What is being done |
 |---|---|
 | **Critical:** the backend takes identity from the `X-MS-CLIENT-PRINCIPAL-NAME` header ([auth_service.py](../../../backend/services/auth_service.py)). With a forwarded port and no Azure in front, any caller could pose as `ADMIN`. | Not deployed yet (owner, 2026-12-04); E04 goes first and lands before the first deploy |
-| Both Telegram session files are no longer authorized, so no messages are captured, and nothing told the owner. | Owner logs in again; E01 adds the banner |
+| Both Telegram session files were no longer authorized, so no messages were captured, and nothing told the owner. | Owner logged in again (2026-12-04); E01 adds the banner |
+| Today an empty `TARGET_GROUPS` makes the listener read every chat, private ones included, and send them to OpenAI ([telegram_service.py](../../../backend/services/telegram_service.py)). | E01 reads groups only; the listener stays off until then |
 | The database and the session live only on the home PC; a disk failure loses every task. | OQ-2 |
 | Saved Messages alerts come from the owner's own account, so Telegram may not ring the phone. | Accepted by the owner; the dashboard banner covers session death |

@@ -57,4 +57,5 @@ The owner sees every target-group message stored, even after downtime, and sees 
 - Saved from the PRD: when the PC was off, the app reads the missed messages when it starts again.
 - Saved from the PRD: the owner could not enter the Telegram login code from the phone; logging in again must not need the terminal.
 - Saved from the PRD: alerts go to the owner's Saved Messages; a dead session shows a red banner on the dashboard.
+- Saved from the owner (2026-12-04): read every group the owner is in, including groups joined later; never read private chats or bot chats. Today an empty `TARGET_GROUPS` makes the listener read every chat, private ones included ([telegram_service.py](../../../../backend/services/telegram_service.py)).
 - Open question: backups of PostgreSQL and the Telegram session (PRD OQ-2). Owner: the user; before this epic ships.

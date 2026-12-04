@@ -142,7 +142,7 @@ svg .lbl{font-size:11px;fill:var(--muted)}
       <p style="margin:0">A personal app that tracks that work: every work item mentioned in the groups, whoever assigns it and whoever it is assigned to.</p>
     </div>
   </div>
-  <p class="hint">Readers: the owner (sole user) and the coding agents that build the epics. Scale (groups, messages per day) is unknown until the Telegram session works again (<a href="#OQ-3">OQ-3</a>). Inputs: requirement.md, high_level_design.md, the architecture spine, the solution design and the existing code.</p>
+  <p class="hint">Readers: the owner (sole user) and the coding agents that build the epics. Scale: the owner is in 217 groups; 70 were active in the last 30 days, with about 260 messages a day. The app reads every group, never private or bot chats (<a href="#OQ-3">OQ-3</a>). Inputs: requirement.md, high_level_design.md, the architecture spine, the solution design and the existing code.</p>
 </section>
 
 <section id="okrs">
@@ -229,7 +229,7 @@ svg .lbl{font-size:11px;fill:var(--muted)}
   <h2>Shared nouns and seams</h2>
   <div class="table-wrap"><table>
     <tr><th>Noun</th><th>What it is</th><th>Major states</th><th>Record held by</th></tr>
-    <tr><td><b>Target group</b></td><td>A Telegram group the app reads, set in <code>TARGET_GROUPS</code></td><td>configured</td><td>App config (env)</td></tr>
+    <tr><td><b>Target group</b></td><td>Any Telegram group the owner is in, including groups joined later; never a private or bot chat</td><td>joined, left</td><td>Telegram (owner's account)</td></tr>
     <tr><td><b>Message</b></td><td>One raw Telegram message from a target group</td><td>stored</td><td>App database, <code>messages</code></td></tr>
     <tr><td><b>Task</b></td><td>One work item found in a message, linked to that message</td><td><code>PENDING</code>, <code>DONE</code></td><td>App database, <code>tasks</code></td></tr>
     <tr><td><b>Comment</b></td><td>A Telegram reply to a captured message, or a note written on the dashboard</td><td>stored</td><td>App database, <code>comments</code></td></tr>
@@ -319,14 +319,15 @@ svg .lbl{font-size:11px;fill:var(--muted)}
     <tr><th>ID</th><th>Decision or question</th><th>Owner</th><th>Needed by</th></tr>
     <tr id="OQ-1"><td class="id">OQ-1</td><td><b>Spine update:</b> change AD-3 (hosting) and AD-6 (identity) to Docker on the home PC and Cloudflare Access</td><td>Architect</td><td>Before E04 starts</td></tr>
     <tr id="OQ-2"><td class="id">OQ-2</td><td><b>Backups:</b> how PostgreSQL and the Telegram session are backed up</td><td>Owner</td><td>Before E01 ships</td></tr>
-    <tr id="OQ-3"><td class="id">OQ-3</td><td><b>Scale:</b> number of target groups and messages per day</td><td>Owner, after the Telegram login works again</td><td>Before E02 starts</td></tr>
+    <tr id="OQ-3"><td class="id">OQ-3</td><td><b>Scale:</b> settled 2026-12-04: read every group (217; 70 active, about 260 messages a day), never private or bot chats</td><td>Owner</td><td>Settled</td></tr>
     <tr id="OQ-4"><td class="id">OQ-4</td><td><b>AI cost ceiling:</b> monthly OpenAI cost the owner accepts</td><td>Owner</td><td>Before E02 ships</td></tr>
     <tr id="OQ-5"><td class="id">OQ-5</td><td><b>Comment author:</b> comments record no author today</td><td>E03</td><td>During E03</td></tr>
   </table></div>
   <div class="table-wrap" style="margin-top:14px"><table>
     <tr><th></th><th>Risk</th><th>What is being done</th></tr>
     <tr><td><span class="sev crit">Critical</span></td><td>The backend takes identity from the <code>X-MS-CLIENT-PRINCIPAL-NAME</code> header. With a forwarded port and no Azure in front, any caller could pose as <code>ADMIN</code>.</td><td>Not deployed yet (owner, 2026-12-04); E04 goes first and lands before the first deploy</td></tr>
-    <tr><td><span class="sev high">High</span></td><td>Both Telegram session files are no longer authorized, so no messages are captured, and nothing told the owner.</td><td>Owner logs in again; E01 adds the banner</td></tr>
+    <tr><td><span class="sev high">High</span></td><td>Both Telegram session files were no longer authorized, so no messages were captured, and nothing told the owner.</td><td>Owner logged in again (2026-12-04); E01 adds the banner</td></tr>
+    <tr><td><span class="sev high">High</span></td><td>Today an empty <code>TARGET_GROUPS</code> makes the listener read every chat, private ones included, and send them to OpenAI.</td><td>E01 reads groups only; the listener stays off until then</td></tr>
     <tr><td><span class="sev high">High</span></td><td>The database and the session live only on the home PC; a disk failure loses every task.</td><td><a href="#OQ-2">OQ-2</a></td></tr>
     <tr><td><span class="sev acc">Accepted</span></td><td>Saved Messages alerts come from the owner's own account, so Telegram may not ring the phone.</td><td>Accepted by the owner; the dashboard banner covers session death</td></tr>
   </table></div>

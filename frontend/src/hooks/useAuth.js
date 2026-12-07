@@ -1,6 +1,15 @@
 import { useState, useEffect, useCallback } from 'react'
 import { checkAuth, getTelegramStatus, logout as apiLogout, getDevUser } from '../api/auth'
 
+export const TELEGRAM_STATUS_POLL_MS = 30_000
+
+export function startTelegramStatusPolling(refreshFn, intervalMs = TELEGRAM_STATUS_POLL_MS) {
+    const id = setInterval(() => {
+        refreshFn()
+    }, intervalMs)
+    return () => clearInterval(id)
+}
+
 export function useAuth() {
     const [user, setUser] = useState(null)
     const [telegramStatus, setTelegramStatus] = useState(null)
@@ -75,12 +84,20 @@ export function useAuth() {
         refreshAuth()
     }, [refreshAuth])
 
+    const isLoggedIn = !!user
+
+    // Poll Telegram session health every 30 seconds while authenticated (AD-12 / E01-REQ-12)
+    useEffect(() => {
+        if (!isLoggedIn) return
+        return startTelegramStatusPolling(refreshTelegramStatus, TELEGRAM_STATUS_POLL_MS)
+    }, [isLoggedIn, refreshTelegramStatus])
+
     return {
         user,
         telegramStatus,
         loading,
         error,
-        isLoggedIn: !!user,
+        isLoggedIn,
         isTelegramConnected: telegramStatus?.connected === true,
         // Only ADMINs may submit the code; the backend decides from the DB role.
         needsTelegramCode: telegramStatus?.status === 'CODE_REQUIRED' && telegramStatus?.can_submit_code === true,

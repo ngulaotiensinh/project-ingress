@@ -4,6 +4,7 @@ import {
     LogOut, User, Users, Layers, Paperclip, Download, FileText, Search, Eye, MessagesSquare
 } from 'lucide-react'
 import { apiClient } from '../api/auth'
+import TelegramHealthBanner from './TelegramHealthBanner'
 
 const GROUP_KEY = 'dashboard_group'
 
@@ -125,7 +126,7 @@ function GroupButton({ active, onClick, icon, label, count, pending }) {
     )
 }
 
-export default function TaskDashboard({ user, onLogout }) {
+export default function TaskDashboard({ user, onLogout, telegramStatus, onRefreshTelegramStatus }) {
     const [activeView, setActiveView] = useState('tasks') // 'tasks' | 'files'
     const [tasks, setTasks] = useState([])
     const [groups, setGroups] = useState([])
@@ -331,6 +332,11 @@ export default function TaskDashboard({ user, onLogout }) {
                     </div>
                 </div>
             </header>
+
+            <TelegramHealthBanner
+                telegramStatus={telegramStatus}
+                onRefreshTelegramStatus={onRefreshTelegramStatus}
+            />
 
             <div className="max-w-7xl mx-auto px-4 py-8 flex gap-6 items-start">
                 {/* Group sidebar */}

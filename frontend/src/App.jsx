@@ -1,16 +1,15 @@
 import { Loader2 } from 'lucide-react'
 import { useAuth } from './hooks/useAuth'
 import LandingPage from './components/LandingPage'
-import TelegramCodePage from './components/TelegramCodePage'
 import TaskDashboard from './components/TaskDashboard'
 
 function App() {
   const {
     user,
+    telegramStatus,
     loading,
     error,
     isLoggedIn,
-    needsTelegramCode,
     refreshTelegramStatus,
     logout
   } = useAuth()
@@ -32,18 +31,15 @@ function App() {
     return <LandingPage error={error} />
   }
 
-  // Logged in but Telegram needs code -> Code Page
-  if (needsTelegramCode) {
-    return (
-      <TelegramCodePage
-        onSuccess={refreshTelegramStatus}
-        onError={(msg) => console.error('Telegram error:', msg)}
-      />
-    )
-  }
-
-  // Fully authenticated -> Task Dashboard
-  return <TaskDashboard user={user} onLogout={logout} />
+  // Authenticated -> Task Dashboard (outage banner + inline ADMIN re-login live on the dashboard)
+  return (
+    <TaskDashboard
+      user={user}
+      onLogout={logout}
+      telegramStatus={telegramStatus}
+      onRefreshTelegramStatus={refreshTelegramStatus}
+    />
+  )
 }
 
 export default App

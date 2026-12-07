@@ -47,8 +47,46 @@ def ensure_client():
 telegram_state = {
     "status": "DISCONNECTED",  # DISCONNECTED, CODE_REQUIRED, CONNECTED, 2FA_REQUIRED
     "phone_code_hash": None,
-    "error": None
+    "error": None,
+    "last_heartbeat_at": None,
 }
+
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 120
+_heartbeat_task = None
+_had_outage = False
+
+
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _heartbeat_interval_seconds() -> float:
+    raw = os.getenv("TELEGRAM_HEARTBEAT_INTERVAL_SECONDS", "").strip()
+    if not raw:
+        return float(DEFAULT_HEARTBEAT_INTERVAL_SECONDS)
+    try:
+        value = float(raw)
+        return value if value > 0 else float(DEFAULT_HEARTBEAT_INTERVAL_SECONDS)
+    except ValueError:
+        logging.warning(f"Ignoring TELEGRAM_HEARTBEAT_INTERVAL_SECONDS={raw!r}: not a positive number.")
+        return float(DEFAULT_HEARTBEAT_INTERVAL_SECONDS)
+
+
+async def send_saved_messages_alert(message: str) -> bool:
+    """Sole outbound Telegram send helper (AD-9 / INV-1).
+
+    Hardcoded to Saved Messages ("me") with no caller-supplied recipient.
+    """
+    if client is None:
+        return False
+    try:
+        if not client.is_connected() or not await client.is_user_authorized():
+            return False
+        await client.send_message("me", message)
+        return True
+    except Exception as e:
+        logging.error(f"Failed to send Saved Messages alert: {e}")
+        return False
 
 # Parse target groups from env
 TARGET_GROUPS = []
@@ -342,7 +380,11 @@ def update_message_content(message_id: int, content: str):
 async def handle_new_message(event):
     """Live Telegram message handler: persist immediately, then consolidate by
     conversation session (debounce 3 min idle, max 15 min / 15 msgs)."""
-    await ingest_message_buffered(event.message)
+    try:
+        await ingest_message_buffered(event.message)
+    except Exception as e:
+        logging.error(f"Telegram message handler failed: {e}")
+        await send_saved_messages_alert(f"[Ingress Alert] Telegram message handler error: {e}")
 
 
 # --- Conversation-session batching & task upsert (Method C) ---
@@ -722,12 +764,77 @@ async def _run_backfill():
         await backfill_recent_messages()
     except Exception as e:
         logging.error(f"Telegram backfill failed: {e}")
+        await send_saved_messages_alert(f"[Ingress Alert] Telegram backfill failed: {e}")
+
+
+async def check_telegram_heartbeat() -> bool:
+    """Verify Telegram connection & authorization and update telegram_state (AD-12 / E01-REQ-10)."""
+    global telegram_state, _had_outage
+
+    def _mark_unhealthy(reason: str):
+        global _had_outage
+        _had_outage = True
+        if telegram_state["status"] not in ("CODE_REQUIRED", "2FA_REQUIRED"):
+            telegram_state["status"] = "DISCONNECTED"
+            telegram_state["error"] = reason
+        logging.warning(f"Telegram heartbeat unhealthy: {reason}")
+
+    if client is None:
+        _mark_unhealthy("Telegram client not initialized")
+        return False
+
+    try:
+        if not client.is_connected():
+            _mark_unhealthy("Telegram client disconnected")
+            return False
+        if not await client.is_user_authorized():
+            _mark_unhealthy("Telegram session is no longer authorized")
+            return False
+
+        recovered = telegram_state["status"] != "CONNECTED" or _had_outage
+        telegram_state["status"] = "CONNECTED"
+        telegram_state["error"] = None
+        telegram_state["last_heartbeat_at"] = _utc_now_iso()
+        _had_outage = False
+        if recovered:
+            _on_connected()
+            await send_saved_messages_alert("[Ingress Alert] Telegram session recovered and connected.")
+        return True
+    except Exception as e:
+        _mark_unhealthy(str(e))
+        return False
+
+
+async def _heartbeat_loop():
+    """Periodically check Telegram session health."""
+    while True:
+        try:
+            await asyncio.sleep(_heartbeat_interval_seconds())
+            await check_telegram_heartbeat()
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            logging.error(f"Unexpected error in Telegram heartbeat loop: {e}")
+
+
+def _ensure_heartbeat_loop():
+    """Start the periodic heartbeat task if an event loop is running and none is active."""
+    global _heartbeat_task
+    if _heartbeat_task is not None and not _heartbeat_task.done():
+        return _heartbeat_task
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    _heartbeat_task = asyncio.create_task(_heartbeat_loop())
+    return _heartbeat_task
 
 
 def _on_connected():
     """Start listening, then read missed history in the background."""
     global _backfill_task
     _register_handler()
+    _ensure_heartbeat_loop()
     if (_backfill_task is None or _backfill_task.done()) and _backfill_days() > 0:
         _backfill_task = asyncio.create_task(_run_backfill())
 
@@ -740,20 +847,22 @@ async def start_telegram_listener():
       The dashboard then posts the code to /api/auth/telegram/code, and
       submit_verification_code() finishes the login and starts listening.
     """
-    print(f"Starting Telegram Client... Listening to: {TARGET_GROUPS}")
+    logging.info(f"Starting Telegram Client... Listening to: {TARGET_GROUPS}")
     if not (API_ID and API_HASH and PHONE):
         telegram_state["status"] = "DISCONNECTED"
         telegram_state["error"] = "API_ID, API_HASH and PHONE_NUMBER must be set"
-        print(f"Telegram not started: {telegram_state['error']}")
+        logging.warning(f"Telegram not started: {telegram_state['error']}")
         return
 
     if await init_telegram_connection():
         _on_connected()
-        print("Telegram Client Started!")
+        logging.info("Telegram Client Started!")
     elif telegram_state["status"] == "CODE_REQUIRED":
-        print("Telegram login code sent. Enter it on the dashboard to start listening.")
+        _ensure_heartbeat_loop()
+        logging.info("Telegram login code sent. Enter it on the dashboard to start listening.")
     else:
-        print(f"Telegram connection failed: {telegram_state['error']}")
+        _ensure_heartbeat_loop()
+        logging.warning(f"Telegram connection failed: {telegram_state['error']}")
 
 def get_chat_checkpoint(chat_id):
     """Return the highest stored telegram_id for `chat_id`, or None if no messages are stored."""
@@ -848,7 +957,21 @@ def save_tasks(tasks_data, message_id):
         db.close()
 
 async def stop_telegram_listener():
-    global telegram_state
+    global telegram_state, _heartbeat_task, _backfill_task
+    if _heartbeat_task and not _heartbeat_task.done():
+        _heartbeat_task.cancel()
+        try:
+            await _heartbeat_task
+        except asyncio.CancelledError:
+            pass
+    _heartbeat_task = None
+    if _backfill_task and not _backfill_task.done():
+        _backfill_task.cancel()
+        try:
+            await _backfill_task
+        except asyncio.CancelledError:
+            pass
+    _backfill_task = None
     if client:
         await client.disconnect()
     telegram_state["status"] = "DISCONNECTED"
@@ -858,12 +981,56 @@ def get_telegram_status():
     return {
         "status": telegram_state["status"],
         "error": telegram_state["error"],
-        "connected": telegram_state["status"] == "CONNECTED"
+        "connected": telegram_state["status"] == "CONNECTED",
+        "last_heartbeat_at": telegram_state["last_heartbeat_at"],
     }
+
+
+async def request_login_code():
+    """Request a fresh Telegram login code for dashboard-initiated re-login (E01-REQ-15)."""
+    global telegram_state, _had_outage
+
+    if not PHONE:
+        telegram_state["status"] = "DISCONNECTED"
+        telegram_state["error"] = "PHONE_NUMBER must be set"
+        _had_outage = True
+        return {"status": "error", "message": telegram_state["error"]}
+
+    try:
+        ensure_client()
+        if not client.is_connected():
+            await client.connect()
+
+        if await client.is_user_authorized():
+            recovered = telegram_state["status"] != "CONNECTED" or _had_outage
+            telegram_state["status"] = "CONNECTED"
+            telegram_state["error"] = None
+            telegram_state["phone_code_hash"] = None
+            telegram_state["last_heartbeat_at"] = _utc_now_iso()
+            _had_outage = False
+            _on_connected()
+            if recovered:
+                await send_saved_messages_alert("[Ingress Alert] Telegram session recovered and connected.")
+            return {"status": "success", "message": "Telegram already connected"}
+
+        result = await client.send_code_request(PHONE)
+        telegram_state["phone_code_hash"] = result.phone_code_hash
+        telegram_state["status"] = "CODE_REQUIRED"
+        telegram_state["error"] = None
+        _had_outage = True
+        return {"status": "code_sent", "message": "Login code sent to Telegram."}
+
+    except Exception as e:
+        telegram_state["status"] = "DISCONNECTED"
+        telegram_state["error"] = str(e)
+        _had_outage = True
+        logging.error(f"Failed to request Telegram login code: {e}")
+        return {"status": "error", "message": str(e)}
+
 
 async def submit_verification_code(code: str):
     """Submits the Telegram verification code."""
-    global telegram_state
+    global telegram_state, _had_outage
 
     if telegram_state["status"] == "CONNECTED":
         return {"status": "success", "message": "Telegram already connected"}
@@ -872,7 +1039,10 @@ async def submit_verification_code(code: str):
     if not telegram_state["phone_code_hash"]:
         await init_telegram_connection()
         if telegram_state["status"] == "CONNECTED":
+            telegram_state["last_heartbeat_at"] = _utc_now_iso()
+            _had_outage = False
             _on_connected()
+            await send_saved_messages_alert("[Ingress Alert] Telegram session re-authenticated and connected.")
             return {"status": "success", "message": "Telegram connected successfully"}
         return {"status": "error", "message": telegram_state["error"] or "A new code was sent to Telegram. Enter that code."}
 
@@ -887,8 +1057,11 @@ async def submit_verification_code(code: str):
         telegram_state["status"] = "CONNECTED"
         telegram_state["error"] = None
         telegram_state["phone_code_hash"] = None
+        telegram_state["last_heartbeat_at"] = _utc_now_iso()
+        _had_outage = False
         _on_connected()
-        print("Telegram Client Started!")
+        await send_saved_messages_alert("[Ingress Alert] Telegram session re-authenticated and connected.")
+        logging.info("Telegram Client Started!")
 
         return {"status": "success", "message": "Telegram connected successfully"}
 
@@ -912,7 +1085,7 @@ async def submit_verification_code(code: str):
 
 async def init_telegram_connection():
     """Initializes Telegram connection, may require code."""
-    global telegram_state
+    global telegram_state, _had_outage
     
     try:
         ensure_client()
@@ -922,6 +1095,7 @@ async def init_telegram_connection():
         if await client.is_user_authorized():
             telegram_state["status"] = "CONNECTED"
             telegram_state["error"] = None
+            telegram_state["last_heartbeat_at"] = _utc_now_iso()
             return True
 
         # Request code
@@ -929,9 +1103,11 @@ async def init_telegram_connection():
         telegram_state["phone_code_hash"] = result.phone_code_hash
         telegram_state["status"] = "CODE_REQUIRED"
         telegram_state["error"] = None
+        _had_outage = True
         return False
         
     except Exception as e:
         telegram_state["status"] = "DISCONNECTED"
         telegram_state["error"] = str(e)
+        _had_outage = True
         return False

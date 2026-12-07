@@ -68,6 +68,11 @@ export const getTelegramStatus = async () => {
     }
 }
 
+export const requestTelegramCode = async () => {
+    const response = await apiClient.post('/auth/telegram/request-code')
+    return response.data
+}
+
 export const submitTelegramCode = async (code) => {
     const response = await apiClient.post('/auth/telegram/code', { code })
     return response.data

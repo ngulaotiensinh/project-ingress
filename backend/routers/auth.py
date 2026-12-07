@@ -55,6 +55,12 @@ async def telegram_status(user: dict = Depends(require_user)):
     return status_info
 
 
+@router.post("/telegram/request-code")
+async def request_telegram_code(user: dict = Depends(require_admin)):
+    """Requests a fresh Telegram login code. ADMIN only (AD-6 / E01-REQ-15)."""
+    return await telegram_service.request_login_code()
+
+
 @router.post("/telegram/code")
 async def submit_telegram_code(body: TelegramCodeRequest, user: dict = Depends(require_admin)):
     """Submits Telegram verification code. ADMIN only (AD-6): it logs the

@@ -1,5 +1,6 @@
 from telethon import TelegramClient, events
 from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError
+from telethon.tl.types import Channel, Chat, User
 import os
 import asyncio
 import datetime
@@ -7,7 +8,10 @@ import inspect
 import logging
 import re
 from dotenv import load_dotenv
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 
+from services import ai_service
 from services.ai_service import extract_tasks, extract_tasks_from_session
 from database import Task, TelegramMessage, TaskComment, MessageAttachment
 from shared.db_utils import SessionLocal
@@ -44,8 +48,46 @@ def ensure_client():
 telegram_state = {
     "status": "DISCONNECTED",  # DISCONNECTED, CODE_REQUIRED, CONNECTED, 2FA_REQUIRED
     "phone_code_hash": None,
-    "error": None
+    "error": None,
+    "last_heartbeat_at": None,
 }
+
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 120
+_heartbeat_task = None
+_had_outage = False
+
+
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _heartbeat_interval_seconds() -> float:
+    raw = os.getenv("TELEGRAM_HEARTBEAT_INTERVAL_SECONDS", "").strip()
+    if not raw:
+        return float(DEFAULT_HEARTBEAT_INTERVAL_SECONDS)
+    try:
+        value = float(raw)
+        return value if value > 0 else float(DEFAULT_HEARTBEAT_INTERVAL_SECONDS)
+    except ValueError:
+        logging.warning(f"Ignoring TELEGRAM_HEARTBEAT_INTERVAL_SECONDS={raw!r}: not a positive number.")
+        return float(DEFAULT_HEARTBEAT_INTERVAL_SECONDS)
+
+
+async def send_saved_messages_alert(message: str) -> bool:
+    """Sole outbound Telegram send helper (AD-9 / INV-1).
+
+    Hardcoded to Saved Messages ("me") with no caller-supplied recipient.
+    """
+    if client is None:
+        return False
+    try:
+        if not client.is_connected() or not await client.is_user_authorized():
+            return False
+        await client.send_message("me", message)
+        return True
+    except Exception as e:
+        logging.error(f"Failed to send Saved Messages alert: {e}")
+        return False
 
 # Parse target groups from env
 TARGET_GROUPS = []
@@ -79,6 +121,29 @@ def _backfill_days() -> int:
     except ValueError:
         logging.warning(f"Ignoring TELEGRAM_BACKFILL_DAYS={raw!r}: not a whole number.")
         return DEFAULT_BACKFILL_DAYS
+
+
+def _is_group_chat(chat) -> bool:
+    """Return True only for Telegram groups and supergroups (never DMs, bots, or broadcast channels)."""
+    if chat is None:
+        return False
+    if isinstance(chat, User):
+        return False
+    if isinstance(chat, Channel):
+        return bool(getattr(chat, "megagroup", False))
+    if isinstance(chat, Chat):
+        return True
+    # Duck-typed fallback for test doubles; fail closed on unrecognized entities.
+    if getattr(chat, "bot", False):
+        return False
+    if getattr(chat, "broadcast", False) and not getattr(chat, "megagroup", False):
+        return False
+    if getattr(chat, "megagroup", False):
+        return True
+    is_group = getattr(chat, "is_group", None)
+    if is_group is not None:
+        return bool(is_group)
+    return False
 
 
 def _is_target(chat_id, chat_username) -> bool:
@@ -246,6 +311,8 @@ async def ingest_message(message) -> bool:
             return False
 
         chat = await message.get_chat()
+        if not _is_group_chat(chat):
+            return False
         chat_username = getattr(chat, 'username', None)
         if not _is_target(chat_id, chat_username):
             return False
@@ -265,6 +332,8 @@ async def ingest_message(message) -> bool:
 
         db_message = save_message_to_db(message.id, chat_id, text, sender_name, chat_title,
                                         sent_at=getattr(message, 'date', None))
+        if db_message is None:
+            return False
 
         attachments = await _download_and_save_attachment(message, db_message)
         if attachments and db_message and not text.strip():
@@ -280,9 +349,11 @@ async def ingest_message(message) -> bool:
                     comment_text = text or (f"[File: {', '.join(a.file_name for a in attachments)}]" if attachments else "")
                     if comment_text:
                         save_comment(original_msg.id, comment_text)
+                    mark_messages_processed([db_message.id])
                     return True
 
         if should_skip_extraction(text, sender_name):
+            mark_messages_processed([db_message.id])
             return True
 
         ai_input = text
@@ -291,10 +362,13 @@ async def ingest_message(message) -> bool:
             ai_input = f"{text}\n[Đính kèm file: {file_labels}]".strip()
 
         recent_ctx = get_recent_context_messages(chat_id, db_message.id) if db_message else []
+        ai_service._last_extract_status = None
         extracted_tasks = await _call_extract_tasks(ai_input, context_messages=recent_ctx)
         if extracted_tasks and db_message:
             logging.info(f"Found {len(extracted_tasks)} tasks in message {message.id}.")
             save_tasks(extracted_tasks, db_message.id)
+        if db_message and ai_service._last_extract_status in (None, "ok"):
+            mark_messages_processed([db_message.id])
         return True
 
 
@@ -312,7 +386,11 @@ def update_message_content(message_id: int, content: str):
 async def handle_new_message(event):
     """Live Telegram message handler: persist immediately, then consolidate by
     conversation session (debounce 3 min idle, max 15 min / 15 msgs)."""
-    await ingest_message_buffered(event.message)
+    try:
+        await ingest_message_buffered(event.message)
+    except Exception as e:
+        logging.error(f"Telegram message handler failed: {e}")
+        await send_saved_messages_alert(f"[Ingress Alert] Telegram message handler error: {e}")
 
 
 # --- Conversation-session batching & task upsert (Method C) ---
@@ -417,18 +495,35 @@ def apply_session_actions(chat_id: int, session_messages, actions):
     updated = 0
     msg_by_id = {m["id"]: m for m in session_messages}
     try:
+        existing_msg_ids = (
+            {
+                row[0]
+                for row in db.query(TelegramMessage.id)
+                .filter(TelegramMessage.id.in_(list(msg_by_id.keys())))
+                .all()
+            }
+            if msg_by_id
+            else set()
+        )
         for item in actions.get("create") or []:
             src_id = item.get("source_message_id")
-            src = msg_by_id.get(src_id) or (session_messages[0] if session_messages else None)
+            src = msg_by_id.get(src_id)
+            if src is None or src["id"] not in existing_msg_ids:
+                logging.warning(
+                    "Skipping session task %r: source_message_id=%r does not match a stored message.",
+                    item.get("title"),
+                    src_id,
+                )
+                continue
             new_task = Task(
                 title=item.get("title", "No Title"),
                 description=item.get("description", ""),
                 status="PENDING",
                 assignee=item.get("assignee"),
                 due_date=item.get("due_date"),
-                message_id=src["id"] if src else None,
+                message_id=src["id"],
                 chat_id=chat_id,
-                sender=src.get("sender") if src else None,
+                sender=src.get("sender"),
             )
             db.add(new_task)
             created += 1
@@ -568,6 +663,8 @@ async def ingest_message_buffered(message) -> bool:
             return False
 
         chat = await message.get_chat()
+        if not _is_group_chat(chat):
+            return False
         chat_username = getattr(chat, "username", None)
         if not _is_target(chat_id, chat_username):
             return False
@@ -589,6 +686,8 @@ async def ingest_message_buffered(message) -> bool:
         db_message = save_message_to_db(
             message.id, chat_id, text, sender_name, chat_title, sent_at=getattr(message, "date", None)
         )
+        if db_message is None:
+            return False
         attachments = await _download_and_save_attachment(message, db_message)
         if attachments and db_message and not text.strip():
             file_labels = ", ".join(a.file_name for a in attachments)
@@ -633,8 +732,10 @@ async def ingest_message_buffered(message) -> bool:
 
 
 async def backfill_recent_messages(days=None) -> int:
-    """Ingest the last `days` days of history from the chats in scope, oldest first.
+    """Ingest missed history from target groups, oldest first.
 
+    For groups with stored messages, resumes after MAX(telegram_id) (min_id).
+    For groups with no stored messages yet, reads the last `days` days.
     Oldest first, so a reply finds the message it answers already stored.
     Returns the number of messages newly ingested.
     """
@@ -643,26 +744,126 @@ async def backfill_recent_messages(days=None) -> int:
         return 0
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
     if not TARGET_GROUPS:
-        logging.warning("TARGET_GROUPS is empty: the backfill reads every chat, private ones included.")
+        logging.warning("TARGET_GROUPS is empty: the backfill reads every group and supergroup.")
 
     ingested = 0
     async for dialog in client.iter_dialogs():
-        if dialog.date is None or dialog.date < since:
+        if not _is_group_chat(dialog.entity):
             continue
         if not _is_target(dialog.id, getattr(dialog.entity, 'username', None)):
             continue
-        async for message in client.iter_messages(dialog.entity, offset_date=since, reverse=True):
+        checkpoint = get_chat_checkpoint(dialog.id)
+        if checkpoint is not None:
+            history_iter = client.iter_messages(dialog.entity, min_id=checkpoint, reverse=True)
+        else:
+            if dialog.date is None or dialog.date < since:
+                continue
+            history_iter = client.iter_messages(dialog.entity, offset_date=since, reverse=True)
+        async for message in history_iter:
             if getattr(message, 'action', None) is not None:  # joins, pins, title changes
                 continue
             if await ingest_message(message):
                 ingested += 1
                 await asyncio.sleep(BACKFILL_PAUSE_SECONDS)
-    logging.info(f"Telegram backfill done: {ingested} new messages from the last {days} days.")
+    logging.info(f"Telegram backfill done: {ingested} new messages.")
     return ingested
 
 
 _handler_registered = False
 _backfill_task = None
+_recovery_task = None
+
+
+async def recover_unprocessed_messages():
+    """Recover stored non-reply group messages with ai_processed_at IS NULL via Method C (E02-REQ-05)."""
+    by_chat = {}
+    already_linked_ids = []
+    async with _ingest_lock:
+        pending_ids = {
+            mid
+            for entry in _pending_sessions.values()
+            for mid in (entry.get("msg_ids") or [])
+        }
+        db = SessionLocal()
+        try:
+            query = db.query(TelegramMessage).filter(TelegramMessage.ai_processed_at.is_(None))
+            if pending_ids:
+                query = query.filter(~TelegramMessage.id.in_(list(pending_ids)))
+            rows = (
+                query.order_by(
+                    TelegramMessage.chat_id.asc(),
+                    TelegramMessage.created_at.asc(),
+                    TelegramMessage.id.asc(),
+                )
+                .all()
+            )
+            if not rows:
+                return 0, 0
+
+            all_ids = [r.id for r in rows]
+            linked_msg_ids = {
+                row[0]
+                for row in db.query(Task.message_id)
+                .filter(Task.message_id.in_(all_ids))
+                .all()
+                if row[0] is not None
+            }
+
+            for m in rows:
+                if m.id in linked_msg_ids:
+                    already_linked_ids.append(m.id)
+                    continue
+                by_chat.setdefault(m.chat_id, []).append(
+                    {
+                        "id": m.id,
+                        "chat_id": m.chat_id,
+                        "chat_title": m.chat_title,
+                        "sender": m.sender,
+                        "content": (m.content or "").strip(),
+                        "att_names": [a.file_name for a in (m.attachments or [])],
+                        "created_at": m.created_at,
+                        "time_str": (
+                            (m.created_at + datetime.timedelta(hours=7)).strftime("%H:%M")
+                            if m.created_at
+                            else ""
+                        ),
+                    }
+                )
+        finally:
+            db.close()
+
+        if already_linked_ids:
+            mark_messages_processed(already_linked_ids)
+
+    total_created = 0
+    total_updated = 0
+    max_gap = _session_max_age_seconds()
+    max_msgs = _session_max_messages()
+
+    for chat_id, msgs in by_chat.items():
+        sessions = split_messages_into_sessions(msgs, max_gap_seconds=max_gap, max_messages=max_msgs)
+        for sess in sessions:
+            try:
+                created, updated = await process_session_messages(
+                    chat_id, sess, chat_title=sess[0].get("chat_title") or ""
+                )
+                total_created += created
+                total_updated += updated
+            except Exception as e:
+                logging.error(f"Startup recovery failed for chat {chat_id}: {e}")
+
+    if total_created or total_updated:
+        logging.info(
+            f"Startup recovery finished: +{total_created} created, ~{total_updated} updated."
+        )
+    return total_created, total_updated
+
+
+async def _run_recovery():
+    try:
+        await recover_unprocessed_messages()
+    except Exception as e:
+        logging.error(f"Startup unprocessed message recovery failed: {e}")
 
 
 def _register_handler():
@@ -675,17 +876,95 @@ def _register_handler():
 
 
 async def _run_backfill():
+    if _recovery_task is not None and not _recovery_task.done():
+        try:
+            await _recovery_task
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
     try:
         await backfill_recent_messages()
     except Exception as e:
         logging.error(f"Telegram backfill failed: {e}")
+        await send_saved_messages_alert(f"[Ingress Alert] Telegram backfill failed: {e}")
+
+
+async def check_telegram_heartbeat() -> bool:
+    """Verify Telegram connection & authorization and update telegram_state (AD-12 / E01-REQ-10)."""
+    global telegram_state, _had_outage
+
+    def _mark_unhealthy(reason: str):
+        global _had_outage
+        _had_outage = True
+        if telegram_state["status"] not in ("CODE_REQUIRED", "2FA_REQUIRED"):
+            telegram_state["status"] = "DISCONNECTED"
+            telegram_state["error"] = reason
+        logging.warning(f"Telegram heartbeat unhealthy: {reason}")
+
+    if client is None:
+        _mark_unhealthy("Telegram client not initialized")
+        return False
+
+    try:
+        if not client.is_connected():
+            _mark_unhealthy("Telegram client disconnected")
+            return False
+        if not await client.is_user_authorized():
+            _mark_unhealthy("Telegram session is no longer authorized")
+            return False
+
+        recovered = telegram_state["status"] != "CONNECTED" or _had_outage
+        telegram_state["status"] = "CONNECTED"
+        telegram_state["error"] = None
+        telegram_state["last_heartbeat_at"] = _utc_now_iso()
+        _had_outage = False
+        if recovered:
+            _on_connected()
+            await send_saved_messages_alert("[Ingress Alert] Telegram session recovered and connected.")
+        return True
+    except Exception as e:
+        _mark_unhealthy(str(e))
+        return False
+
+
+async def _heartbeat_loop():
+    """Periodically check Telegram session health."""
+    while True:
+        try:
+            await asyncio.sleep(_heartbeat_interval_seconds())
+            await check_telegram_heartbeat()
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            logging.error(f"Unexpected error in Telegram heartbeat loop: {e}")
+
+
+def _ensure_heartbeat_loop():
+    """Start the periodic heartbeat task if an event loop is running and none is active."""
+    global _heartbeat_task
+    if _heartbeat_task is not None and not _heartbeat_task.done():
+        return _heartbeat_task
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    _heartbeat_task = asyncio.create_task(_heartbeat_loop())
+    return _heartbeat_task
 
 
 def _on_connected():
-    """Start listening, then read recent history once per process in the background."""
-    global _backfill_task
+    """Start listening, then recover unprocessed messages before running missed-history backfill."""
+    global _backfill_task, _recovery_task
     _register_handler()
-    if _backfill_task is None and _backfill_days() > 0:
+    _ensure_heartbeat_loop()
+    if _recovery_task is None or _recovery_task.done():
+        try:
+            asyncio.get_running_loop()
+            _recovery_task = asyncio.create_task(_run_recovery())
+        except RuntimeError:
+            pass
+    if (_backfill_task is None or _backfill_task.done()) and _backfill_days() > 0:
         _backfill_task = asyncio.create_task(_run_backfill())
 
 
@@ -697,20 +976,35 @@ async def start_telegram_listener():
       The dashboard then posts the code to /api/auth/telegram/code, and
       submit_verification_code() finishes the login and starts listening.
     """
-    print(f"Starting Telegram Client... Listening to: {TARGET_GROUPS}")
+    logging.info(f"Starting Telegram Client... Listening to: {TARGET_GROUPS}")
     if not (API_ID and API_HASH and PHONE):
         telegram_state["status"] = "DISCONNECTED"
         telegram_state["error"] = "API_ID, API_HASH and PHONE_NUMBER must be set"
-        print(f"Telegram not started: {telegram_state['error']}")
+        logging.warning(f"Telegram not started: {telegram_state['error']}")
         return
 
     if await init_telegram_connection():
         _on_connected()
-        print("Telegram Client Started!")
+        logging.info("Telegram Client Started!")
     elif telegram_state["status"] == "CODE_REQUIRED":
-        print("Telegram login code sent. Enter it on the dashboard to start listening.")
+        _ensure_heartbeat_loop()
+        logging.info("Telegram login code sent. Enter it on the dashboard to start listening.")
     else:
-        print(f"Telegram connection failed: {telegram_state['error']}")
+        _ensure_heartbeat_loop()
+        logging.warning(f"Telegram connection failed: {telegram_state['error']}")
+
+def get_chat_checkpoint(chat_id):
+    """Return the highest stored telegram_id for `chat_id`, or None if no messages are stored."""
+    db = SessionLocal()
+    try:
+        return (
+            db.query(func.max(TelegramMessage.telegram_id))
+            .filter(TelegramMessage.chat_id == chat_id)
+            .scalar()
+        )
+    finally:
+        db.close()
+
 
 def get_message_by_telegram_id(telegram_id, chat_id):
     db = SessionLocal()
@@ -734,11 +1028,6 @@ def _to_naive_utc(value):
 def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None, sent_at=None):
     db = SessionLocal()
     try:
-        # Check if exists (dedup)
-        existing = db.query(TelegramMessage).filter(TelegramMessage.telegram_id == telegram_id, TelegramMessage.chat_id == chat_id).first()
-        if existing:
-            return existing
-            
         new_msg = TelegramMessage(
             telegram_id=telegram_id,
             chat_id=chat_id,
@@ -752,8 +1041,13 @@ def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None, s
         db.commit()
         db.refresh(new_msg)
         return new_msg
+    except IntegrityError:
+        db.rollback()
+        logging.info(f"Skipping duplicate Telegram message {telegram_id} in chat {chat_id}.")
+        return None
     except Exception as e:
-        print(f"Error saving message: {e}")
+        db.rollback()
+        logging.error(f"Error saving message {telegram_id} in chat {chat_id}: {e}")
         return None
     finally:
         db.close()
@@ -768,13 +1062,21 @@ def save_comment(message_id, content):
         db.add(new_comment)
         db.commit()
     except Exception as e:
-        print(f"Error saving comment: {e}")
+        db.rollback()
+        logging.error(f"Error saving comment: {e}")
     finally:
         db.close()
 
 def save_tasks(tasks_data, message_id):
+    if message_id is None:
+        logging.warning("Skipping save_tasks: missing valid source message_id.")
+        return
     db = SessionLocal()
     try:
+        source_msg = db.query(TelegramMessage).filter(TelegramMessage.id == message_id).first()
+        if source_msg is None:
+            logging.warning(f"Skipping save_tasks: source message_id={message_id} not found.")
+            return
         for task_item in tasks_data:
             new_task = Task(
                 title=task_item.get("title", "No Title"),
@@ -782,17 +1084,41 @@ def save_tasks(tasks_data, message_id):
                 status="PENDING",
                 assignee=task_item.get("assignee"),
                 due_date=task_item.get("due_date"),
-                message_id=message_id 
+                message_id=source_msg.id,
+                chat_id=source_msg.chat_id,
+                sender=source_msg.sender,
             )
             db.add(new_task)
         db.commit()
     except Exception as e:
-        print(f"Error saving tasks: {e}")
+        db.rollback()
+        logging.error(f"Error saving tasks: {e}")
     finally:
         db.close()
 
 async def stop_telegram_listener():
-    global telegram_state
+    global telegram_state, _heartbeat_task, _backfill_task, _recovery_task
+    if _heartbeat_task and not _heartbeat_task.done():
+        _heartbeat_task.cancel()
+        try:
+            await _heartbeat_task
+        except asyncio.CancelledError:
+            pass
+    _heartbeat_task = None
+    if _backfill_task and not _backfill_task.done():
+        _backfill_task.cancel()
+        try:
+            await _backfill_task
+        except asyncio.CancelledError:
+            pass
+    _backfill_task = None
+    if _recovery_task and not _recovery_task.done():
+        _recovery_task.cancel()
+        try:
+            await _recovery_task
+        except asyncio.CancelledError:
+            pass
+    _recovery_task = None
     if client:
         await client.disconnect()
     telegram_state["status"] = "DISCONNECTED"
@@ -802,12 +1128,56 @@ def get_telegram_status():
     return {
         "status": telegram_state["status"],
         "error": telegram_state["error"],
-        "connected": telegram_state["status"] == "CONNECTED"
+        "connected": telegram_state["status"] == "CONNECTED",
+        "last_heartbeat_at": telegram_state["last_heartbeat_at"],
     }
+
+
+async def request_login_code():
+    """Request a fresh Telegram login code for dashboard-initiated re-login (E01-REQ-15)."""
+    global telegram_state, _had_outage
+
+    if not PHONE:
+        telegram_state["status"] = "DISCONNECTED"
+        telegram_state["error"] = "PHONE_NUMBER must be set"
+        _had_outage = True
+        return {"status": "error", "message": telegram_state["error"]}
+
+    try:
+        ensure_client()
+        if not client.is_connected():
+            await client.connect()
+
+        if await client.is_user_authorized():
+            recovered = telegram_state["status"] != "CONNECTED" or _had_outage
+            telegram_state["status"] = "CONNECTED"
+            telegram_state["error"] = None
+            telegram_state["phone_code_hash"] = None
+            telegram_state["last_heartbeat_at"] = _utc_now_iso()
+            _had_outage = False
+            _on_connected()
+            if recovered:
+                await send_saved_messages_alert("[Ingress Alert] Telegram session recovered and connected.")
+            return {"status": "success", "message": "Telegram already connected"}
+
+        result = await client.send_code_request(PHONE)
+        telegram_state["phone_code_hash"] = result.phone_code_hash
+        telegram_state["status"] = "CODE_REQUIRED"
+        telegram_state["error"] = None
+        _had_outage = True
+        return {"status": "code_sent", "message": "Login code sent to Telegram."}
+
+    except Exception as e:
+        telegram_state["status"] = "DISCONNECTED"
+        telegram_state["error"] = str(e)
+        _had_outage = True
+        logging.error(f"Failed to request Telegram login code: {e}")
+        return {"status": "error", "message": str(e)}
+
 
 async def submit_verification_code(code: str):
     """Submits the Telegram verification code."""
-    global telegram_state
+    global telegram_state, _had_outage
 
     if telegram_state["status"] == "CONNECTED":
         return {"status": "success", "message": "Telegram already connected"}
@@ -816,7 +1186,10 @@ async def submit_verification_code(code: str):
     if not telegram_state["phone_code_hash"]:
         await init_telegram_connection()
         if telegram_state["status"] == "CONNECTED":
+            telegram_state["last_heartbeat_at"] = _utc_now_iso()
+            _had_outage = False
             _on_connected()
+            await send_saved_messages_alert("[Ingress Alert] Telegram session re-authenticated and connected.")
             return {"status": "success", "message": "Telegram connected successfully"}
         return {"status": "error", "message": telegram_state["error"] or "A new code was sent to Telegram. Enter that code."}
 
@@ -831,8 +1204,11 @@ async def submit_verification_code(code: str):
         telegram_state["status"] = "CONNECTED"
         telegram_state["error"] = None
         telegram_state["phone_code_hash"] = None
+        telegram_state["last_heartbeat_at"] = _utc_now_iso()
+        _had_outage = False
         _on_connected()
-        print("Telegram Client Started!")
+        await send_saved_messages_alert("[Ingress Alert] Telegram session re-authenticated and connected.")
+        logging.info("Telegram Client Started!")
 
         return {"status": "success", "message": "Telegram connected successfully"}
 
@@ -856,7 +1232,7 @@ async def submit_verification_code(code: str):
 
 async def init_telegram_connection():
     """Initializes Telegram connection, may require code."""
-    global telegram_state
+    global telegram_state, _had_outage
     
     try:
         ensure_client()
@@ -866,6 +1242,7 @@ async def init_telegram_connection():
         if await client.is_user_authorized():
             telegram_state["status"] = "CONNECTED"
             telegram_state["error"] = None
+            telegram_state["last_heartbeat_at"] = _utc_now_iso()
             return True
 
         # Request code
@@ -873,9 +1250,11 @@ async def init_telegram_connection():
         telegram_state["phone_code_hash"] = result.phone_code_hash
         telegram_state["status"] = "CODE_REQUIRED"
         telegram_state["error"] = None
+        _had_outage = True
         return False
         
     except Exception as e:
         telegram_state["status"] = "DISCONNECTED"
         telegram_state["error"] = str(e)
+        _had_outage = True
         return False

@@ -1,2 +1,34 @@
 # Stories of epic-complete-task-extraction, one [[entry]] per story, in build order.
-# None yet: the epic is unrefined.
+# Both stories share backend/services/ai_service.py and backend/services/telegram_service.py; story 2 builds on story 1's Pydantic validation and spend-cap guards, so story 2 waits on story 1.
+
+[[entry]]
+id = 1
+type = "story"
+title = "Validated task extraction, config model, and monthly AI spend cap"
+description = "Task extraction validates single-message and Method C session outputs with Pydantic, recovers unextracted messages on startup, reads Local LLM and Gemini models from env config, and enforces a $10/month cloud AI spend cap with a Saved Messages alert."
+verify = "Run backend tests: malformed AI JSON/fields are logged and skipped without crashing, unprocessed Method C messages recover on startup, model names come from env config, and hitting the $10 monthly cloud cap skips Gemini calls while sending one Saved Messages alert."
+covers = ["E02-REQ-01", "E02-REQ-02", "E02-REQ-03", "E02-REQ-04", "E02-REQ-05", "E02-REQ-06", "E02-REQ-07", "E02-REQ-08"]
+okrs = ["OKR-1", "OKR-2"]
+invariants = ["INV-1"]
+context = ["_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md", "_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md"]
+references = ["architecture — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md (AD-4, AD-5, AD-9)", "companion — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md, section 3. Architecture"]
+after = ["2.1"]
+hitl = false
+risk = "medium"
+refine = true
+
+[[entry]]
+id = 2
+type = "story"
+title = "Reply progress inference and latest-event-wins task status"
+description = "Replies to task messages infer progress with Pydantic validation and update task status only when their UTC message date is newer than status_updated_at, matching the same latest-event-wins rule on owner dashboard updates."
+verify = "Run backend tests: a newer reply moves a task between PENDING and DONE, an older backfilled reply stores its comment without overriding a newer owner decision, and PUT /api/tasks/{id}/status validates PENDING|DONE and stamps UTC status_updated_at."
+covers = ["E02-REQ-09", "E02-REQ-10", "E02-REQ-11", "E02-REQ-12", "E02-REQ-13", "E02-REQ-14"]
+okrs = ["OKR-3"]
+invariants = ["INV-1"]
+context = ["_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md", "_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md"]
+references = ["architecture — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md (AD-4, AD-5, AD-8, AD-11)", "companion — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md, section 2. Model"]
+after = [1, "2.1"]
+hitl = false
+risk = "medium"
+refine = true

@@ -30,6 +30,8 @@ def gemini(monkeypatch):
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.delenv("LOCAL_LLM_URL", raising=False)
     monkeypatch.setattr(ai_service, "RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(ai_service, "_get_monthly_spend_status", lambda ym=None: (0.0, False))
+    monkeypatch.setattr(ai_service, "_record_ai_spend", lambda in_t, out_t, cost, ym=None: (0.0, False))
     state = {"responses": [], "requests": []}
 
     async def fake_post(self, url, headers=None, json=None, **kwargs):

@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import BigInteger, Column, Float, Integer, String, Text, DateTime, ForeignKey, UniqueConstraint
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 import datetime
@@ -22,6 +22,9 @@ class User(Base):
 
 class TelegramMessage(Base):
     __tablename__ = "messages"
+    __table_args__ = (
+        UniqueConstraint("chat_id", "telegram_id", name="uq_messages_chat_id_telegram_id"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     telegram_id = Column(Integer, index=True)
@@ -88,6 +91,23 @@ class TaskComment(Base):
 
     task = relationship("Task", back_populates="comments")
     message = relationship("TelegramMessage", back_populates="comments")
+
+
+class AIMonthlySpend(Base):
+    """Tracks UTC monthly cloud AI token usage, estimated USD cost, and cap alert state."""
+    __tablename__ = "ai_monthly_spend"
+
+    year_month = Column(String(7), primary_key=True)  # UTC YYYY-MM
+    input_tokens = Column(BigInteger, default=0, nullable=False)
+    output_tokens = Column(BigInteger, default=0, nullable=False)
+    estimated_cost_usd = Column(Float, default=0.0, nullable=False)
+    cap_alert_sent_at = Column(DateTime, nullable=True)
+    updated_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow,
+        nullable=False,
+    )
 
 
 def seed_owner_user(session_factory=SessionLocal):

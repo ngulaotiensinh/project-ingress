@@ -3,7 +3,7 @@ title: 'Only a verified Cloudflare Access identity gets in'
 type: feature
 ticket: '1'
 created: '2026-12-04'
-status: built
+status: done
 baseline_revision: '779a275f8b52c09deeab21de63239a98795b55a8'
 route: full
 route_source: auto

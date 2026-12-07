@@ -3,7 +3,7 @@ title: 'The app runs on the home PC behind Cloudflare'
 type: feature
 ticket: '2'
 created: '2026-12-07'
-status: built
+status: done
 baseline_revision: 'ef6b59c625721482e6eb3c1d0b7284b090545b80'
 route: full
 route_source: auto

@@ -9,6 +9,7 @@ sources: [_bmad-output/initiative-project-ingress/initiative-project-ingress.md,
 companions: [_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md, _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md]
 after: []
 refined: true
+status: done
 risk: high
 ---
 
@@ -109,3 +110,4 @@ Self-hosting (CAP-8, AD-2, AD-3, AD-7, AD-13):
 - Assumption: the owner email for E04-REQ-08 comes from an env setting such as `OWNER_EMAIL`.
 - Assumption: logout sends the browser to Cloudflare's Access logout path (`/cdn-cgi/access/logout`).
 - Assumption: the owner creates the tunnel, the Access application and the email policy in the Cloudflare dashboard; this step needs a person.
+- Decision (2026-12-07): owner confirmed all live home-PC and Cloudflare Done-when checks (no port forwarding/published ports, 1 Uvicorn worker, Access login and reboot persistence, PC-off Cloudflare error page, old secrets rotated) and chose to skip the retrospective; epic closed as done.

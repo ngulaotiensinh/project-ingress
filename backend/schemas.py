@@ -1,6 +1,12 @@
+from enum import Enum
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime
+
+
+class TaskStatus(str, Enum):
+    PENDING = "PENDING"
+    DONE = "DONE"
 
 class TaskBase(BaseModel):
     title: str
@@ -52,6 +58,7 @@ class TaskResponse(TaskBase):
     assignee: Optional[str]
     chat_title: Optional[str]
     message_time: Optional[datetime] = None
+    status_updated_at: Optional[datetime] = None
     comments: List[CommentResponse] = []
     attachments: List[AttachmentResponse] = []
 

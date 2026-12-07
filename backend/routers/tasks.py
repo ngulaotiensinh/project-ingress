@@ -1,3 +1,4 @@
+import datetime
 import os
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
@@ -109,6 +110,7 @@ def read_tasks(skip: int = 0, limit: int = Query(500, ge=1, le=2000), chat_id: O
             "attachments": list(t.message.attachments) if t.message else [],
             "chat_title": t.message.chat_title if t.message else "Unknown",
             "message_time": t.message.created_at if t.message else None,
+            "status_updated_at": t.status_updated_at,
         }
         results.append(task_dict)
         
@@ -290,14 +292,19 @@ def read_task_context(
 
 
 @router.put("/{task_id}/status", response_model=schemas.TaskResponse)
-def update_task_status(task_id: int, status: str, db: Session = Depends(get_db), user: dict = Depends(get_current_user)):
+def update_task_status(
+    task_id: int,
+    status: schemas.TaskStatus,
+    db: Session = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    
-    task.status = status
-    db.commit()
-    db.refresh(task)
+
+    if task.apply_status_event(status.value, datetime.datetime.utcnow()):
+        db.commit()
+        db.refresh(task)
     return task
 
 @router.post("/{task_id}/comments", response_model=schemas.CommentResponse)

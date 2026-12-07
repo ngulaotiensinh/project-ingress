@@ -295,6 +295,67 @@ async def _call_extract_tasks(text: str, context_messages=None):
     return await extract_tasks(text)
 
 
+_PROGRESS_TO_STATUS = {
+    "done": "DONE",
+    "not_done": "PENDING",
+}
+
+
+async def _handle_reply_progress(original_msg, comment_text: str, reply_sent_at) -> int:
+    """Infer progress from a reply to a task-linked message and apply latest-event-wins status (AD-4, AD-11)."""
+    if not original_msg or not comment_text or not comment_text.strip():
+        return 0
+
+    db = SessionLocal()
+    try:
+        linked_tasks = db.query(Task).filter(Task.message_id == original_msg.id).all()
+        if not linked_tasks:
+            return 0
+        task_payload = [
+            {
+                "id": t.id,
+                "title": t.title,
+                "description": t.description,
+                "status": t.status,
+            }
+            for t in linked_tasks
+        ]
+    finally:
+        db.close()
+
+    try:
+        progress = await ai_service.infer_task_progress(
+            comment_text,
+            task_payload,
+            source_message_text=getattr(original_msg, "content", None) or "",
+        )
+    except Exception as exc:
+        logging.error("Reply progress inference failed for message %s: %s", original_msg.id, exc)
+        return 0
+
+    target_status = _PROGRESS_TO_STATUS.get(progress)
+    if not target_status:
+        return 0
+
+    event_time = _to_naive_utc(reply_sent_at) or datetime.datetime.utcnow()
+    updated = 0
+    db = SessionLocal()
+    try:
+        tasks = db.query(Task).filter(Task.message_id == original_msg.id).all()
+        for task in tasks:
+            if task.apply_status_event(target_status, event_time):
+                updated += 1
+        if updated:
+            db.commit()
+        return updated
+    except Exception as exc:
+        db.rollback()
+        logging.error("Error applying reply progress status for message %s: %s", original_msg.id, exc)
+        return 0
+    finally:
+        db.close()
+
+
 # One message at a time: live messages and the backfill must not both pass the
 # "already stored?" check for the same message and extract its tasks twice.
 _ingest_lock = asyncio.Lock()
@@ -348,8 +409,10 @@ async def ingest_message(message) -> bool:
                 if original_msg:
                     comment_text = text or (f"[File: {', '.join(a.file_name for a in attachments)}]" if attachments else "")
                     if comment_text:
-                        save_comment(original_msg.id, comment_text)
+                        save_comment(original_msg.id, comment_text, created_at=getattr(message, "date", None))
                     mark_messages_processed([db_message.id])
+                    if comment_text:
+                        await _handle_reply_progress(original_msg, comment_text, getattr(message, "date", None))
                     return True
 
         if should_skip_extraction(text, sender_name):
@@ -591,7 +654,42 @@ async def process_session_messages(chat_id: int, session_messages, chat_title: s
     )
     if actions is None:
         return 0, 0
-    return apply_session_actions(chat_id, session_messages, actions)
+    created, updated = apply_session_actions(chat_id, session_messages, actions)
+    if created > 0:
+        valid_msg_ids = {m["id"] for m in session_messages}
+        created_src_ids = {
+            item.get("source_message_id")
+            for item in (actions.get("create") or [])
+            if item.get("source_message_id") in valid_msg_ids
+        }
+        if created_src_ids:
+            replay_items = []
+            db = SessionLocal()
+            try:
+                src_msgs = {
+                    m.id: m
+                    for m in db.query(TelegramMessage)
+                    .filter(TelegramMessage.id.in_(list(created_src_ids)))
+                    .all()
+                }
+                comments = (
+                    db.query(TaskComment)
+                    .filter(TaskComment.message_id.in_(list(created_src_ids)))
+                    .order_by(TaskComment.created_at.asc(), TaskComment.id.asc())
+                    .all()
+                )
+                for comment in comments:
+                    src_msg = src_msgs.get(comment.message_id)
+                    if src_msg is not None and comment.content:
+                        # Touch attributes before closing session
+                        _ = (src_msg.id, src_msg.content)
+                        replay_items.append((src_msg, comment.content, comment.created_at))
+            finally:
+                db.close()
+
+            for src_msg, content, created_at in replay_items:
+                await _handle_reply_progress(src_msg, content, created_at)
+    return created, updated
 
 
 async def flush_chat_session(chat_id: int):
@@ -703,9 +801,11 @@ async def ingest_message_buffered(message) -> bool:
                         f"[File: {', '.join(a.file_name for a in attachments)}]" if attachments else ""
                     )
                     if comment_text:
-                        save_comment(original_msg.id, comment_text)
+                        save_comment(original_msg.id, comment_text, created_at=getattr(message, "date", None))
                     if db_message:
                         mark_messages_processed([db_message.id])
+                    if comment_text:
+                        await _handle_reply_progress(original_msg, comment_text, getattr(message, "date", None))
                     return True
 
         if not db_message:
@@ -1052,12 +1152,13 @@ def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None, s
     finally:
         db.close()
 
-def save_comment(message_id, content):
+def save_comment(message_id, content, created_at=None):
     db = SessionLocal()
     try:
         new_comment = TaskComment(
             message_id=message_id,
-            content=content
+            content=content,
+            created_at=_to_naive_utc(created_at) or datetime.datetime.utcnow(),
         )
         db.add(new_comment)
         db.commit()

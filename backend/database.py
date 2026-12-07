@@ -66,6 +66,7 @@ class Task(Base):
     assignee = Column(String, nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    status_updated_at = Column(DateTime, nullable=True)
     
     message_id = Column(Integer, ForeignKey("messages.id"), nullable=True)
     original_message_id = Column(Integer, nullable=True)
@@ -74,6 +75,24 @@ class Task(Base):
 
     message = relationship("TelegramMessage", back_populates="tasks")
     comments = relationship("TaskComment", back_populates="task", cascade="all, delete-orphan")
+
+    def apply_status_event(self, new_status: str, event_time: datetime.datetime) -> bool:
+        """Apply a status change only if its UTC event time is strictly later than status_updated_at (AD-11)."""
+        if event_time.tzinfo is not None:
+            normalized = event_time.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        else:
+            normalized = event_time
+
+        current = self.status_updated_at
+        if current is not None and current.tzinfo is not None:
+            current = current.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+        if current is not None and normalized <= current:
+            return False
+
+        self.status = new_status
+        self.status_updated_at = normalized
+        return True
 
     @property
     def chat_title(self):

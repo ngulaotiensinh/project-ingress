@@ -7,7 +7,7 @@ import math
 import os
 import re
 import weakref
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import httpx
 from dotenv import load_dotenv
@@ -261,6 +261,21 @@ class SessionUpdateAction(BaseModel):
     @classmethod
     def _validate_comment(cls, value: Any) -> Optional[str]:
         return _validate_optional_str(value, "comment")
+
+
+class ProgressInferenceResult(BaseModel):
+    """Pydantic v2 contract for reply progress inference (AD-5 / E02-REQ-09, E02-REQ-10)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    progress: Literal["done", "not_done", "no_change"]
+
+    @field_validator("progress", mode="before")
+    @classmethod
+    def _normalize_progress(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("progress must be a string")
+        return value.strip().lower().replace("-", "_").replace(" ", "_")
 
 
 # --- UTC Monthly Cloud AI Spend Tracking & Cap Enforcement (E02-REQ-06..08, INV-1) ---
@@ -1007,3 +1022,195 @@ async def extract_tasks_from_session(
     except Exception as e:
         logging.error(f"Error extracting session tasks with Gemini: {e}")
         return None
+
+
+# --- Reply Progress Inference (E02-REQ-09, E02-REQ-10, AD-4, AD-5) ---
+
+PROGRESS_SYSTEM_PROMPT = """
+You are a Vietnamese/English project manager assistant. A team member replied to a Telegram message that produced one or more tasks.
+Classify whether the reply indicates a clear change in task completion status.
+
+Return JSON with exactly one field: {"progress": "done" | "not_done" | "no_change"}
+
+RULES:
+- "done": The reply clearly states the task is completed, finished, fixed, delivered, or resolved
+  (e.g., "xong rồi", "em làm xong rồi ạ", "đã hoàn thành", "done", "fixed", "đã gửi bản mới rồi anh").
+- "not_done": The reply clearly states the task is NOT done, reopened, still broken, rejected, or needs rework
+  (e.g., "chưa xong", "vẫn lỗi anh ơi", "chưa được", "reopen", "làm lại giúp em", "chưa gửi được").
+- "no_change": The reply is an acknowledgement ("ok anh", "dạ vâng", "để em làm"), a question, a clarification,
+  a partial note without clear completion/reopen intent, an FYI, or unrelated chatter.
+When uncertain or ambiguous, ALWAYS return {"progress": "no_change"}.
+"""
+
+PROGRESS_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "progress": {
+            "type": "STRING",
+            "enum": ["done", "not_done", "no_change"],
+        }
+    },
+    "required": ["progress"],
+}
+
+
+def _format_progress_prompt(
+    reply_text: str,
+    tasks: List[Dict[str, Any]],
+    source_message_text: str = "",
+) -> str:
+    parts = []
+    if source_message_text and source_message_text.strip():
+        parts.append(f"ORIGINAL MESSAGE:\n{source_message_text.strip()}\n")
+    parts.append("LINKED TASKS:")
+    for t in tasks:
+        title = t.get("title") or "Untitled"
+        status = t.get("status") or "PENDING"
+        desc = (t.get("description") or "").replace("\n", " ")[:180]
+        parts.append(f"- [{status}] {title}" + (f" ({desc})" if desc else ""))
+    parts.append(f"\nREPLY MESSAGE:\n{reply_text.strip()}")
+    return "\n".join(parts)
+
+
+def _parse_progress_result(content: str) -> str:
+    """Validate LLM progress output via Pydantic v2; log and return 'no_change' on malformed data."""
+    cleaned = _strip_code_fences(content or "")
+    if not cleaned:
+        logging.warning("Skipping empty progress inference output; defaulting to no_change.")
+        return "no_change"
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        logging.warning("Skipping unparseable progress inference JSON: %s", exc)
+        return "no_change"
+    if not isinstance(data, dict):
+        logging.warning(
+            "Skipping malformed progress inference output: expected JSON object, got %s",
+            type(data).__name__,
+        )
+        return "no_change"
+    try:
+        validated = ProgressInferenceResult.model_validate(data)
+    except ValidationError as exc:
+        logging.warning("Skipping malformed progress inference result: %s", exc)
+        return "no_change"
+    return validated.progress
+
+
+async def infer_task_progress(
+    reply_text: str,
+    tasks: List[Dict[str, Any]],
+    source_message_text: str = "",
+) -> str:
+    """Infer task progress ('done' | 'not_done' | 'no_change') from a Telegram reply.
+
+    Reuses get_ai_config(), Local LLM $0 path, and Gemini UTC monthly spend-cap enforcement.
+    Never raises; returns 'no_change' on unconfigured provider, spend-cap skip, error, or malformed output.
+    """
+    if not reply_text or not reply_text.strip() or not tasks:
+        return "no_change"
+
+    user_prompt = _format_progress_prompt(reply_text, tasks, source_message_text)
+    cfg = get_ai_config()
+
+    # 1. Try local OpenAI-compatible LLM first when configured ($0 spend, unaffected by cloud cap)
+    local_url = cfg["local_llm_url"]
+    if local_url:
+        model = cfg["local_llm_model"]
+        headers = {"Content-Type": "application/json"}
+        local_key = cfg["local_llm_api_key"]
+        if local_key:
+            headers["Authorization"] = f"Bearer {local_key}"
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": PROGRESS_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+                resp = await client.post(local_url, headers=headers, json=payload)
+            if resp.status_code == 200:
+                choices = resp.json().get("choices") or []
+                if choices:
+                    content = (choices[0].get("message") or {}).get("content") or ""
+                    _record_ai_spend(0, 0, 0.0)
+                    return _parse_progress_result(content)
+            logging.warning(
+                "Local LLM (%s) progress call returned HTTP %s; falling back to Gemini.",
+                model,
+                resp.status_code,
+            )
+        except Exception as exc:
+            logging.warning(
+                "Local LLM (%s) progress call failed (%s); falling back to Gemini.",
+                model,
+                exc,
+            )
+
+    # 2. Fallback to Google Gemini (subject to UTC monthly spend cap)
+    api_key = cfg["gemini_api_key"]
+    if not api_key:
+        logging.warning("GEMINI_API_KEY is not configured; skipping reply progress inference.")
+        return "no_change"
+
+    ym = _current_utc_year_month()
+    cap_usd = cfg["monthly_spend_cap_usd"]
+    current_spend, alert_sent = _get_monthly_spend_status(ym)
+    if current_spend >= cap_usd:
+        logging.warning(
+            "Monthly cloud AI spend cap reached for %s ($%.4f / $%.2f); skipping Gemini progress inference.",
+            ym,
+            current_spend,
+            cap_usd,
+        )
+        if not alert_sent:
+            await _notify_spend_cap_reached(ym, current_spend, cap_usd)
+        return "no_change"
+
+    model = cfg["gemini_model"]
+    url = GEMINI_API_URL.format(model=model)
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    body = {
+        "systemInstruction": {"parts": [{"text": PROGRESS_SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": PROGRESS_RESPONSE_SCHEMA,
+            "temperature": 0,
+        },
+    }
+    prompt_text = f"{PROGRESS_SYSTEM_PROMPT}\n{user_prompt}"
+
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+            for attempt in (1, 2):
+                resp = await client.post(url, headers=headers, json=body)
+                if resp.status_code in RETRY_STATUSES and attempt == 1:
+                    logging.warning("Gemini %s progress call answered %s; retrying once.", model, resp.status_code)
+                    await asyncio.sleep(RETRY_DELAY_SECONDS)
+                    continue
+                break
+        if resp.status_code != 200:
+            logging.error(
+                "Gemini %s progress inference failed: HTTP %s %s",
+                model,
+                resp.status_code,
+                resp.text[:300],
+            )
+            return "no_change"
+        resp_payload = resp.json()
+        has_candidates, response_text = _extract_gemini_text(resp_payload)
+        in_tok, out_tok, cost_usd = _estimate_gemini_cost(resp_payload, prompt_text, response_text)
+        new_total, alert_sent = _record_ai_spend(in_tok, out_tok, cost_usd, ym)
+        if new_total >= cap_usd and not alert_sent:
+            await _notify_spend_cap_reached(ym, new_total, cap_usd)
+        if not has_candidates or not response_text:
+            return "no_change"
+        return _parse_progress_result(response_text)
+    except Exception as exc:
+        logging.error("Error inferring task progress with Gemini: %s", exc)
+        return "no_change"

@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import BigInteger, Column, Integer, String, Text, DateTime, ForeignKey, UniqueConstraint
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 import datetime
@@ -22,6 +22,9 @@ class User(Base):
 
 class TelegramMessage(Base):
     __tablename__ = "messages"
+    __table_args__ = (
+        UniqueConstraint("chat_id", "telegram_id", name="uq_messages_chat_id_telegram_id"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     telegram_id = Column(Integer, index=True)

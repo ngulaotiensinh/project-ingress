@@ -1,5 +1,6 @@
 from telethon import TelegramClient, events
 from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError
+from telethon.tl.types import Channel, Chat, User
 import os
 import asyncio
 import datetime
@@ -7,6 +8,8 @@ import inspect
 import logging
 import re
 from dotenv import load_dotenv
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 
 from services.ai_service import extract_tasks, extract_tasks_from_session
 from database import Task, TelegramMessage, TaskComment, MessageAttachment
@@ -79,6 +82,29 @@ def _backfill_days() -> int:
     except ValueError:
         logging.warning(f"Ignoring TELEGRAM_BACKFILL_DAYS={raw!r}: not a whole number.")
         return DEFAULT_BACKFILL_DAYS
+
+
+def _is_group_chat(chat) -> bool:
+    """Return True only for Telegram groups and supergroups (never DMs, bots, or broadcast channels)."""
+    if chat is None:
+        return False
+    if isinstance(chat, User):
+        return False
+    if isinstance(chat, Channel):
+        return bool(getattr(chat, "megagroup", False))
+    if isinstance(chat, Chat):
+        return True
+    # Duck-typed fallback for test doubles; fail closed on unrecognized entities.
+    if getattr(chat, "bot", False):
+        return False
+    if getattr(chat, "broadcast", False) and not getattr(chat, "megagroup", False):
+        return False
+    if getattr(chat, "megagroup", False):
+        return True
+    is_group = getattr(chat, "is_group", None)
+    if is_group is not None:
+        return bool(is_group)
+    return False
 
 
 def _is_target(chat_id, chat_username) -> bool:
@@ -246,6 +272,8 @@ async def ingest_message(message) -> bool:
             return False
 
         chat = await message.get_chat()
+        if not _is_group_chat(chat):
+            return False
         chat_username = getattr(chat, 'username', None)
         if not _is_target(chat_id, chat_username):
             return False
@@ -265,6 +293,8 @@ async def ingest_message(message) -> bool:
 
         db_message = save_message_to_db(message.id, chat_id, text, sender_name, chat_title,
                                         sent_at=getattr(message, 'date', None))
+        if db_message is None:
+            return False
 
         attachments = await _download_and_save_attachment(message, db_message)
         if attachments and db_message and not text.strip():
@@ -568,6 +598,8 @@ async def ingest_message_buffered(message) -> bool:
             return False
 
         chat = await message.get_chat()
+        if not _is_group_chat(chat):
+            return False
         chat_username = getattr(chat, "username", None)
         if not _is_target(chat_id, chat_username):
             return False
@@ -589,6 +621,8 @@ async def ingest_message_buffered(message) -> bool:
         db_message = save_message_to_db(
             message.id, chat_id, text, sender_name, chat_title, sent_at=getattr(message, "date", None)
         )
+        if db_message is None:
+            return False
         attachments = await _download_and_save_attachment(message, db_message)
         if attachments and db_message and not text.strip():
             file_labels = ", ".join(a.file_name for a in attachments)
@@ -633,8 +667,10 @@ async def ingest_message_buffered(message) -> bool:
 
 
 async def backfill_recent_messages(days=None) -> int:
-    """Ingest the last `days` days of history from the chats in scope, oldest first.
+    """Ingest missed history from target groups, oldest first.
 
+    For groups with stored messages, resumes after MAX(telegram_id) (min_id).
+    For groups with no stored messages yet, reads the last `days` days.
     Oldest first, so a reply finds the message it answers already stored.
     Returns the number of messages newly ingested.
     """
@@ -643,21 +679,28 @@ async def backfill_recent_messages(days=None) -> int:
         return 0
     since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
     if not TARGET_GROUPS:
-        logging.warning("TARGET_GROUPS is empty: the backfill reads every chat, private ones included.")
+        logging.warning("TARGET_GROUPS is empty: the backfill reads every group and supergroup.")
 
     ingested = 0
     async for dialog in client.iter_dialogs():
-        if dialog.date is None or dialog.date < since:
+        if not _is_group_chat(dialog.entity):
             continue
         if not _is_target(dialog.id, getattr(dialog.entity, 'username', None)):
             continue
-        async for message in client.iter_messages(dialog.entity, offset_date=since, reverse=True):
+        checkpoint = get_chat_checkpoint(dialog.id)
+        if checkpoint is not None:
+            history_iter = client.iter_messages(dialog.entity, min_id=checkpoint, reverse=True)
+        else:
+            if dialog.date is None or dialog.date < since:
+                continue
+            history_iter = client.iter_messages(dialog.entity, offset_date=since, reverse=True)
+        async for message in history_iter:
             if getattr(message, 'action', None) is not None:  # joins, pins, title changes
                 continue
             if await ingest_message(message):
                 ingested += 1
                 await asyncio.sleep(BACKFILL_PAUSE_SECONDS)
-    logging.info(f"Telegram backfill done: {ingested} new messages from the last {days} days.")
+    logging.info(f"Telegram backfill done: {ingested} new messages.")
     return ingested
 
 
@@ -682,10 +725,10 @@ async def _run_backfill():
 
 
 def _on_connected():
-    """Start listening, then read recent history once per process in the background."""
+    """Start listening, then read missed history in the background."""
     global _backfill_task
     _register_handler()
-    if _backfill_task is None and _backfill_days() > 0:
+    if (_backfill_task is None or _backfill_task.done()) and _backfill_days() > 0:
         _backfill_task = asyncio.create_task(_run_backfill())
 
 
@@ -712,6 +755,19 @@ async def start_telegram_listener():
     else:
         print(f"Telegram connection failed: {telegram_state['error']}")
 
+def get_chat_checkpoint(chat_id):
+    """Return the highest stored telegram_id for `chat_id`, or None if no messages are stored."""
+    db = SessionLocal()
+    try:
+        return (
+            db.query(func.max(TelegramMessage.telegram_id))
+            .filter(TelegramMessage.chat_id == chat_id)
+            .scalar()
+        )
+    finally:
+        db.close()
+
+
 def get_message_by_telegram_id(telegram_id, chat_id):
     db = SessionLocal()
     try:
@@ -734,11 +790,6 @@ def _to_naive_utc(value):
 def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None, sent_at=None):
     db = SessionLocal()
     try:
-        # Check if exists (dedup)
-        existing = db.query(TelegramMessage).filter(TelegramMessage.telegram_id == telegram_id, TelegramMessage.chat_id == chat_id).first()
-        if existing:
-            return existing
-            
         new_msg = TelegramMessage(
             telegram_id=telegram_id,
             chat_id=chat_id,
@@ -752,8 +803,13 @@ def save_message_to_db(telegram_id, chat_id, content, sender, chat_title=None, s
         db.commit()
         db.refresh(new_msg)
         return new_msg
+    except IntegrityError:
+        db.rollback()
+        logging.info(f"Skipping duplicate Telegram message {telegram_id} in chat {chat_id}.")
+        return None
     except Exception as e:
-        print(f"Error saving message: {e}")
+        db.rollback()
+        logging.error(f"Error saving message {telegram_id} in chat {chat_id}: {e}")
         return None
     finally:
         db.close()

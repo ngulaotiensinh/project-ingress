@@ -1,24 +1,439 @@
-"""Task extraction from chat messages with Google Gemini (REST API over httpx)."""
+"""Task extraction from chat messages with Local LLM + Google Gemini (REST API over httpx)."""
 import asyncio
 import datetime
 import json
 import logging
+import math
 import os
-from typing import Any, Dict, List, Optional
+import re
+import weakref
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 load_dotenv()
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LOCAL_LLM_MODEL = "gemma-4"
+DEFAULT_MONTHLY_SPEND_CAP_USD = 10.0
+DEFAULT_GEMINI_INPUT_COST_PER_1M_USD = 0.10
+DEFAULT_GEMINI_OUTPUT_COST_PER_1M_USD = 0.40
 REQUEST_TIMEOUT_SECONDS = 30.0
 # Gemini answers 429/5xx when a model is briefly overloaded; one retry is enough
 # for a listener that handles messages one at a time.
 RETRY_STATUSES = {429, 500, 503}
 RETRY_DELAY_SECONDS = 2.0
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# Tracks the outcome of the most recent extract_tasks() call ("ok", "cap_reached",
+# "error", "unconfigured") so callers like ingest_message() know whether to stamp
+# ai_processed_at or leave it NULL for later recovery.
+_last_extract_status: Optional[str] = None
+_spend_alert_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_spend_alert_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _spend_alert_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _spend_alert_locks[loop] = lock
+    return lock
+
+
+def _parse_non_negative_float(raw: Optional[str], default: float, var_name: str) -> float:
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        val = float(text)
+        if not math.isfinite(val) or val < 0:
+            logging.warning("Ignoring invalid %s=%r; using default %.4f.", var_name, raw, default)
+            return default
+        return val
+    except ValueError:
+        logging.warning("Ignoring invalid %s=%r; using default %.4f.", var_name, raw, default)
+        return default
+
+
+def get_ai_config() -> Dict[str, Any]:
+    """Read all LLM model, endpoint, and spend-cap settings from environment config."""
+    return {
+        "gemini_api_key": os.getenv("GEMINI_API_KEY", "").strip(),
+        "gemini_model": os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL,
+        "local_llm_url": os.getenv("LOCAL_LLM_URL", "").strip(),
+        "local_llm_model": os.getenv("LOCAL_LLM_MODEL", "").strip() or DEFAULT_LOCAL_LLM_MODEL,
+        "local_llm_api_key": os.getenv("LOCAL_LLM_API_KEY", "").strip(),
+        "monthly_spend_cap_usd": _parse_non_negative_float(
+            os.getenv("AI_MONTHLY_SPEND_CAP_USD"),
+            DEFAULT_MONTHLY_SPEND_CAP_USD,
+            "AI_MONTHLY_SPEND_CAP_USD",
+        ),
+        "gemini_input_cost_per_1m_usd": _parse_non_negative_float(
+            os.getenv("GEMINI_INPUT_COST_PER_1M_USD"),
+            DEFAULT_GEMINI_INPUT_COST_PER_1M_USD,
+            "GEMINI_INPUT_COST_PER_1M_USD",
+        ),
+        "gemini_output_cost_per_1m_usd": _parse_non_negative_float(
+            os.getenv("GEMINI_OUTPUT_COST_PER_1M_USD"),
+            DEFAULT_GEMINI_OUTPUT_COST_PER_1M_USD,
+            "GEMINI_OUTPUT_COST_PER_1M_USD",
+        ),
+    }
+
+
+def _normalize_assignee(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        parts = [str(x).strip() for x in value if x is not None and str(x).strip()]
+        return ", ".join(parts) if parts else None
+    if isinstance(value, str):
+        return value.strip() or None
+    raise ValueError("assignee must be a string, list of strings, or null")
+
+
+def _normalize_due_date(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("due_date must be a YYYY-MM-DD string or null")
+    val = value.strip()
+    if val.lower() in ("", "null", "none"):
+        return None
+    if not _ISO_DATE_RE.match(val):
+        raise ValueError(f"due_date must match YYYY-MM-DD: {value!r}")
+    try:
+        datetime.date.fromisoformat(val)
+    except ValueError as exc:
+        raise ValueError(f"invalid calendar due_date: {value!r}") from exc
+    return val
+
+
+def _validate_strict_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{field_name} must be an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and (stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit())):
+            return int(stripped)
+    raise ValueError(f"{field_name} must be an integer")
+
+
+def _validate_optional_str(value: Any, field_name: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string or null")
+    return value.strip() or None
+
+
+class ExtractedTask(BaseModel):
+    """Pydantic v2 contract for one single-message extracted task (AD-5 / E02-REQ-01)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    title: str
+    description: Optional[str] = None
+    assignee: Optional[str] = None
+    due_date: Optional[str] = None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _validate_title(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("title must be a non-empty string")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("title must not be blank")
+        return cleaned
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _validate_description(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("description must be a string or null")
+        return value.strip()
+
+    @field_validator("assignee", mode="before")
+    @classmethod
+    def _validate_assignee(cls, value: Any) -> Optional[str]:
+        return _normalize_assignee(value)
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def _validate_due_date(cls, value: Any) -> Optional[str]:
+        return _normalize_due_date(value)
+
+
+class SessionCreateAction(BaseModel):
+    """Pydantic v2 contract for one Method C 'create' action (E02-REQ-01)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    source_message_id: int
+    title: str
+    description: str = ""
+    assignee: Optional[str] = None
+    due_date: Optional[str] = None
+
+    @field_validator("source_message_id", mode="before")
+    @classmethod
+    def _validate_source_message_id(cls, value: Any) -> int:
+        return _validate_strict_int(value, "source_message_id")
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _validate_title(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("title must be a non-empty string")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("title must not be blank")
+        return cleaned
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _validate_description(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("description must be a string")
+        return value.strip()
+
+    @field_validator("assignee", mode="before")
+    @classmethod
+    def _validate_assignee(cls, value: Any) -> Optional[str]:
+        return _normalize_assignee(value)
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def _validate_due_date(cls, value: Any) -> Optional[str]:
+        return _normalize_due_date(value)
+
+
+class SessionUpdateAction(BaseModel):
+    """Pydantic v2 contract for one Method C 'update' action (E02-REQ-01)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    task_id: int
+    title: Optional[str] = None
+    append_description: Optional[str] = None
+    assignee: Optional[str] = None
+    due_date: Optional[str] = None
+    comment: Optional[str] = None
+
+    @field_validator("task_id", mode="before")
+    @classmethod
+    def _validate_task_id(cls, value: Any) -> int:
+        return _validate_strict_int(value, "task_id")
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _validate_title(cls, value: Any) -> Optional[str]:
+        return _validate_optional_str(value, "title")
+
+    @field_validator("append_description", mode="before")
+    @classmethod
+    def _validate_append_description(cls, value: Any) -> Optional[str]:
+        return _validate_optional_str(value, "append_description")
+
+    @field_validator("assignee", mode="before")
+    @classmethod
+    def _validate_assignee(cls, value: Any) -> Optional[str]:
+        return _normalize_assignee(value)
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def _validate_due_date(cls, value: Any) -> Optional[str]:
+        return _normalize_due_date(value)
+
+    @field_validator("comment", mode="before")
+    @classmethod
+    def _validate_comment(cls, value: Any) -> Optional[str]:
+        return _validate_optional_str(value, "comment")
+
+
+# --- UTC Monthly Cloud AI Spend Tracking & Cap Enforcement (E02-REQ-06..08, INV-1) ---
+
+def _current_utc_year_month(now: Optional[datetime.datetime] = None) -> str:
+    dt = now or datetime.datetime.now(datetime.timezone.utc)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.timezone.utc)
+    return dt.strftime("%Y-%m")
+
+
+def _estimate_gemini_cost(
+    payload: Dict[str, Any],
+    prompt_text: str,
+    response_text: str,
+) -> Tuple[int, int, float]:
+    """Compute (input_tokens, output_tokens, cost_usd) from Gemini usageMetadata or char fallback."""
+    usage = payload.get("usageMetadata") if isinstance(payload, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+
+    raw_in = usage.get("promptTokenCount")
+    if isinstance(raw_in, int) and not isinstance(raw_in, bool) and raw_in >= 0:
+        input_tokens = raw_in
+    else:
+        input_tokens = max(1, len(prompt_text) // 4) if prompt_text else 0
+
+    raw_out = usage.get("candidatesTokenCount")
+    if isinstance(raw_out, int) and not isinstance(raw_out, bool) and raw_out >= 0:
+        output_tokens = raw_out
+    else:
+        output_tokens = max(1, len(response_text) // 4) if response_text else 0
+
+    cfg = get_ai_config()
+    cost_usd = (
+        (input_tokens / 1_000_000.0) * cfg["gemini_input_cost_per_1m_usd"]
+        + (output_tokens / 1_000_000.0) * cfg["gemini_output_cost_per_1m_usd"]
+    )
+    return input_tokens, output_tokens, cost_usd
+
+
+def _get_monthly_spend_status(year_month: Optional[str] = None) -> Tuple[float, bool]:
+    """Return (estimated_cost_usd, cap_alert_sent) for the given UTC YYYY-MM."""
+    ym = year_month or _current_utc_year_month()
+    try:
+        import database
+        from shared import db_utils
+
+        db = db_utils.SessionLocal()
+        try:
+            row = (
+                db.query(database.AIMonthlySpend)
+                .filter(database.AIMonthlySpend.year_month == ym)
+                .first()
+            )
+            if row is None:
+                return 0.0, False
+            return float(row.estimated_cost_usd or 0.0), row.cap_alert_sent_at is not None
+        finally:
+            db.close()
+    except Exception as exc:
+        logging.warning("Could not read ai_monthly_spend for %s: %s", ym, exc)
+        return 0.0, False
+
+
+def _record_ai_spend(
+    input_tokens: int,
+    output_tokens: int,
+    cost_usd: float,
+    year_month: Optional[str] = None,
+) -> Tuple[float, bool]:
+    """Accumulate tokens & USD cost into ai_monthly_spend for the UTC month.
+
+    Returns (updated_total_cost_usd, cap_alert_sent). Never raises.
+    """
+    ym = year_month or _current_utc_year_month()
+    try:
+        import database
+        from shared import db_utils
+
+        db = db_utils.SessionLocal()
+        try:
+            row = (
+                db.query(database.AIMonthlySpend)
+                .filter(database.AIMonthlySpend.year_month == ym)
+                .first()
+            )
+            now = datetime.datetime.utcnow()
+            if row is None:
+                row = database.AIMonthlySpend(
+                    year_month=ym,
+                    input_tokens=max(0, int(input_tokens)),
+                    output_tokens=max(0, int(output_tokens)),
+                    estimated_cost_usd=max(0.0, float(cost_usd)),
+                    cap_alert_sent_at=None,
+                    updated_at=now,
+                )
+                db.add(row)
+            else:
+                row.input_tokens = int(row.input_tokens or 0) + max(0, int(input_tokens))
+                row.output_tokens = int(row.output_tokens or 0) + max(0, int(output_tokens))
+                row.estimated_cost_usd = float(row.estimated_cost_usd or 0.0) + max(0.0, float(cost_usd))
+                row.updated_at = now
+            db.commit()
+            return float(row.estimated_cost_usd), row.cap_alert_sent_at is not None
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+    except Exception as exc:
+        logging.warning("Could not record ai_monthly_spend for %s: %s", ym, exc)
+        return float(cost_usd), False
+
+
+def _mark_spend_cap_alert_sent(year_month: str) -> None:
+    try:
+        import database
+        from shared import db_utils
+
+        db = db_utils.SessionLocal()
+        try:
+            row = (
+                db.query(database.AIMonthlySpend)
+                .filter(database.AIMonthlySpend.year_month == year_month)
+                .first()
+            )
+            now = datetime.datetime.utcnow()
+            if row is None:
+                row = database.AIMonthlySpend(
+                    year_month=year_month,
+                    input_tokens=0,
+                    output_tokens=0,
+                    estimated_cost_usd=0.0,
+                    cap_alert_sent_at=now,
+                    updated_at=now,
+                )
+                db.add(row)
+            else:
+                row.cap_alert_sent_at = now
+                row.updated_at = now
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+    except Exception as exc:
+        logging.warning("Could not stamp cap_alert_sent_at for %s: %s", year_month, exc)
+
+
+async def _notify_spend_cap_reached(year_month: str, spend_usd: float, cap_usd: float) -> bool:
+    """Alert owner's Saved Messages once per UTC month via send_saved_messages_alert (INV-1)."""
+    async with _get_spend_alert_lock():
+        _, already_sent = _get_monthly_spend_status(year_month)
+        if already_sent:
+            return False
+
+        alert_text = (
+            f"[Ingress Alert] Monthly cloud AI spend cap reached for {year_month}: "
+            f"${spend_usd:.4f} / ${cap_usd:.2f}. Paid Gemini calls are paused until next UTC month; "
+            "raw messages will continue to be stored."
+        )
+        try:
+            from services.telegram_service import send_saved_messages_alert
+
+            sent = await send_saved_messages_alert(alert_text)
+            if sent:
+                _mark_spend_cap_alert_sent(year_month)
+            return bool(sent)
+        except Exception as exc:
+            logging.error("Failed to send monthly AI spend cap alert: %s", exc)
+            return False
+
 
 SYSTEM_PROMPT = """
 You are an intelligent Vietnamese/English project manager assistant. Your PRIMARY GOAL is to filter out noise and extract ONLY LEGITIMATE TASKS from Telegram group chat messages.
@@ -121,7 +536,7 @@ def _build_request(text: str, context_messages: Optional[List[Dict[str, Any]]] =
     }
 
 
-def _parse_json_tasks(content: str) -> List[Dict[str, Any]]:
+def _strip_code_fences(content: str) -> str:
     cleaned = content.strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
@@ -130,42 +545,51 @@ def _parse_json_tasks(content: str) -> List[Dict[str, Any]]:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
+    return cleaned
+
+
+def _parse_json_tasks(content: str) -> List[Dict[str, Any]]:
+    cleaned = _strip_code_fences(content)
     if not cleaned:
         return []
-    data = json.loads(cleaned)
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        logging.warning("Skipping unparseable task extraction JSON: %s", exc)
+        return []
+
     tasks = data.get("tasks", []) if isinstance(data, dict) else data
     if not isinstance(tasks, list):
+        logging.warning("Skipping task extraction output: expected 'tasks' list, got %s", type(tasks).__name__)
         return []
-    cleaned_tasks = []
-    for t in tasks:
-        if not isinstance(t, dict):
+
+    cleaned_tasks: List[Dict[str, Any]] = []
+    for idx, raw in enumerate(tasks):
+        if not isinstance(raw, dict):
+            logging.warning("Skipping non-object task item at index %d: %r", idx, raw)
             continue
-        title = str(t.get("title") or "").strip()
-        if not title:
+        try:
+            validated = ExtractedTask.model_validate(raw)
+        except ValidationError as exc:
+            logging.warning("Skipping malformed extracted task at index %d: %s", idx, exc)
             continue
-        item = dict(t)
-        item["title"] = title
-        assignee = item.get("assignee")
-        if isinstance(assignee, list):
-            parts = [str(x).strip() for x in assignee if str(x).strip()]
-            item["assignee"] = ", ".join(parts) if parts else None
-        elif isinstance(assignee, str):
-            item["assignee"] = assignee.strip() or None
-        due = item.get("due_date")
-        if isinstance(due, str) and due.strip().lower() in ("", "null", "none"):
-            item["due_date"] = None
-        cleaned_tasks.append(item)
+        cleaned_tasks.append(validated.model_dump(exclude_unset=True))
     return cleaned_tasks
 
 
-def _parse_tasks(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _extract_gemini_text(payload: Dict[str, Any]) -> Tuple[bool, str]:
+    """Return (has_candidates, combined_text) from a Gemini generateContent response."""
     candidates = payload.get("candidates") or []
     if not candidates:
         logging.warning(f"Gemini returned no candidates: {payload.get('promptFeedback')}")
-        return []
+        return False, ""
     parts = (candidates[0].get("content") or {}).get("parts") or []
-    content = "".join(part.get("text", "") for part in parts).strip()
-    if not content:
+    return True, "".join(part.get("text", "") for part in parts).strip()
+
+
+def _parse_tasks(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    has_candidates, content = _extract_gemini_text(payload)
+    if not has_candidates or not content:
         return []
     return _parse_json_tasks(content)
 
@@ -177,10 +601,11 @@ async def _extract_with_local_llm(
 ) -> Optional[List[Dict[str, Any]]]:
     """Call an OpenAI-compatible local LLM (e.g. Gemma 4 on localhost:8080).
 
-    Returns a list of tasks on success, or None if unreachable/failed so the
-    caller can fall back to Gemini.
+    Returns a list of tasks on success (recording $0 spend), or None if
+    unreachable/failed so the caller can fall back to Gemini.
     """
-    model = os.getenv("LOCAL_LLM_MODEL", "").strip() or DEFAULT_LOCAL_LLM_MODEL
+    cfg = get_ai_config()
+    model = cfg["local_llm_model"]
     payload = {
         "model": model,
         "messages": [
@@ -191,7 +616,7 @@ async def _extract_with_local_llm(
         "response_format": {"type": "json_object"},
     }
     headers = {"Content-Type": "application/json"}
-    api_key = os.getenv("LOCAL_LLM_API_KEY", "").strip()
+    api_key = cfg["local_llm_api_key"]
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -207,6 +632,7 @@ async def _extract_with_local_llm(
             logging.warning("Local LLM returned no choices; falling back to Gemini.")
             return None
         content = (choices[0].get("message") or {}).get("content") or ""
+        _record_ai_spend(0, 0, 0.0)
         return _parse_json_tasks(content)
     except Exception as e:
         logging.warning(f"Local LLM ({model}) unavailable ({e}); falling back to Gemini.")
@@ -217,29 +643,55 @@ async def extract_tasks(
     text: str,
     context_messages: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
+    global _last_extract_status
     if not text or not text.strip():
+        _last_extract_status = "ok"
         return []
 
-    local_url = os.getenv("LOCAL_LLM_URL", "").strip()
+    cfg = get_ai_config()
+    local_url = cfg["local_llm_url"]
     if local_url:
         local_result = await _extract_with_local_llm(local_url, text, context_messages)
         if local_result is not None:
+            _last_extract_status = "ok"
             return local_result
 
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    api_key = cfg["gemini_api_key"]
     if not api_key:
         logging.warning("GEMINI_API_KEY is not configured; skipping task extraction.")
+        _last_extract_status = "unconfigured"
         return []
 
-    model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    ym = _current_utc_year_month()
+    cap_usd = cfg["monthly_spend_cap_usd"]
+    current_spend, alert_sent = _get_monthly_spend_status(ym)
+    if current_spend >= cap_usd:
+        logging.warning(
+            "Monthly cloud AI spend cap reached for %s ($%.4f / $%.2f); skipping Gemini task extraction.",
+            ym,
+            current_spend,
+            cap_usd,
+        )
+        if not alert_sent:
+            await _notify_spend_cap_reached(ym, current_spend, cap_usd)
+        _last_extract_status = "cap_reached"
+        return []
+
+    model = cfg["gemini_model"]
     url = GEMINI_API_URL.format(model=model)
     # The key goes in a header, never in the URL, so it stays out of logs.
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    request_body = _build_request(text, context_messages)
+    prompt_text = (
+        request_body["systemInstruction"]["parts"][0]["text"]
+        + "\n"
+        + request_body["contents"][0]["parts"][0]["text"]
+    )
 
     try:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
             for attempt in (1, 2):
-                resp = await client.post(url, headers=headers, json=_build_request(text, context_messages))
+                resp = await client.post(url, headers=headers, json=request_body)
                 if resp.status_code in RETRY_STATUSES and attempt == 1:
                     logging.warning(f"Gemini {model} answered {resp.status_code}; retrying once.")
                     await asyncio.sleep(RETRY_DELAY_SECONDS)
@@ -247,10 +699,21 @@ async def extract_tasks(
                 break
         if resp.status_code != 200:
             logging.error(f"Gemini {model} task extraction failed: HTTP {resp.status_code} {resp.text[:300]}")
+            _last_extract_status = "error"
             return []
-        return _parse_tasks(resp.json())
+        payload = resp.json()
+        has_candidates, response_text = _extract_gemini_text(payload)
+        in_tok, out_tok, cost_usd = _estimate_gemini_cost(payload, prompt_text, response_text)
+        new_total, alert_sent = _record_ai_spend(in_tok, out_tok, cost_usd, ym)
+        if new_total >= cap_usd and not alert_sent:
+            await _notify_spend_cap_reached(ym, new_total, cap_usd)
+        _last_extract_status = "ok"
+        if not has_candidates or not response_text:
+            return []
+        return _parse_json_tasks(response_text)
     except Exception as e:
         logging.error(f"Error extracting tasks with Gemini: {e}")
+        _last_extract_status = "error"
         return []
 
 
@@ -328,24 +791,6 @@ SESSION_RESPONSE_SCHEMA = {
 }
 
 
-def _normalize_assignee(value: Any) -> Optional[str]:
-    if isinstance(value, list):
-        parts = [str(x).strip() for x in value if str(x).strip()]
-        return ", ".join(parts) if parts else None
-    if isinstance(value, str):
-        return value.strip() or None
-    return None
-
-
-def _normalize_due_date(value: Any) -> Optional[str]:
-    if not isinstance(value, str):
-        return None
-    val = value.strip()
-    if val.lower() in ("", "null", "none"):
-        return None
-    return val
-
-
 def _format_session_prompt(
     messages: List[Dict[str, Any]],
     existing_tasks: List[Dict[str, Any]],
@@ -376,75 +821,77 @@ def _format_session_prompt(
     return "\n".join(parts)
 
 
-def _strip_code_fences(content: str) -> str:
-    cleaned = content.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        cleaned = "\n".join(lines).strip()
-    return cleaned
-
-
 def _parse_session_actions(
     content: str,
     valid_msg_ids: List[int],
     valid_task_ids: set,
-) -> Dict[str, List[Dict[str, Any]]]:
+) -> Optional[Dict[str, List[Dict[str, Any]]]]:
     cleaned = _strip_code_fences(content)
     if not cleaned:
         return {"create": [], "update": []}
-    data = json.loads(cleaned)
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        logging.warning("Unparseable JSON in session extraction output: %s", exc)
+        return None
     if not isinstance(data, dict):
-        return {"create": [], "update": []}
+        logging.warning("Invalid session extraction root type %s; expected JSON object.", type(data).__name__)
+        return None
 
     valid_msg_set = set(valid_msg_ids)
-    fallback_msg_id = valid_msg_ids[0] if valid_msg_ids else None
+
+    raw_creates = data.get("create")
+    if raw_creates is None:
+        raw_creates = []
+    elif not isinstance(raw_creates, list):
+        logging.warning("Ignoring non-list 'create' field in session output: %r", raw_creates)
+        raw_creates = []
 
     creates: List[Dict[str, Any]] = []
-    for raw in data.get("create") or []:
+    for idx, raw in enumerate(raw_creates):
         if not isinstance(raw, dict):
+            logging.warning("Skipping non-object session create action at index %d: %r", idx, raw)
             continue
-        title = str(raw.get("title") or "").strip()
-        if not title:
-            continue
-        src_id = raw.get("source_message_id")
         try:
-            src_id = int(src_id) if src_id is not None else fallback_msg_id
-        except (TypeError, ValueError):
-            src_id = fallback_msg_id
-        if src_id not in valid_msg_set:
-            src_id = fallback_msg_id
-        creates.append(
-            {
-                "source_message_id": src_id,
-                "title": title,
-                "description": str(raw.get("description") or "").strip(),
-                "assignee": _normalize_assignee(raw.get("assignee")),
-                "due_date": _normalize_due_date(raw.get("due_date")),
-            }
-        )
+            validated = SessionCreateAction.model_validate(raw)
+        except ValidationError as exc:
+            logging.warning("Skipping malformed session create action at index %d: %s", idx, exc)
+            continue
+        if validated.source_message_id not in valid_msg_set:
+            logging.warning(
+                "Skipping session create action at index %d: source_message_id=%s not in session messages %s",
+                idx,
+                validated.source_message_id,
+                valid_msg_ids,
+            )
+            continue
+        creates.append(validated.model_dump())
+
+    raw_updates = data.get("update")
+    if raw_updates is None:
+        raw_updates = []
+    elif not isinstance(raw_updates, list):
+        logging.warning("Ignoring non-list 'update' field in session output: %r", raw_updates)
+        raw_updates = []
 
     updates: List[Dict[str, Any]] = []
-    for raw in data.get("update") or []:
+    for idx, raw in enumerate(raw_updates):
         if not isinstance(raw, dict):
+            logging.warning("Skipping non-object session update action at index %d: %r", idx, raw)
             continue
         try:
-            tid = int(raw.get("task_id"))
-        except (TypeError, ValueError):
+            validated = SessionUpdateAction.model_validate(raw)
+        except ValidationError as exc:
+            logging.warning("Skipping malformed session update action at index %d: %s", idx, exc)
             continue
-        if tid not in valid_task_ids:
+        if validated.task_id not in valid_task_ids:
+            logging.warning(
+                "Skipping session update action at index %d: task_id=%s not in valid open tasks",
+                idx,
+                validated.task_id,
+            )
             continue
-        upd = {
-            "task_id": tid,
-            "title": str(raw.get("title")).strip() if raw.get("title") else None,
-            "append_description": str(raw.get("append_description")).strip() if raw.get("append_description") else None,
-            "assignee": _normalize_assignee(raw.get("assignee")),
-            "due_date": _normalize_due_date(raw.get("due_date")),
-            "comment": str(raw.get("comment")).strip() if raw.get("comment") else None,
-        }
+        upd = validated.model_dump()
         if any(upd[k] for k in ("title", "append_description", "assignee", "due_date", "comment")):
             updates.append(upd)
 
@@ -458,8 +905,8 @@ async def extract_tasks_from_session(
 ) -> Optional[Dict[str, List[Dict[str, Any]]]]:
     """Analyze a conversation session and return {'create': [...], 'update': [...]}.
 
-    Returns None on complete LLM failure so the caller knows not to mark messages
-    as processed.
+    Returns None on complete LLM failure, unparseable output, or spend-cap skip so
+    the caller leaves messages unprocessed (ai_processed_at IS NULL).
     """
     if not messages:
         return {"create": [], "update": []}
@@ -471,12 +918,14 @@ async def extract_tasks_from_session(
     sys_prompt = f"{SESSION_SYSTEM_PROMPT}\nToday's date is {today}; resolve relative dates against it."
     user_prompt = _format_session_prompt(messages, existing_tasks, chat_title)
 
-    # 1. Try local OpenAI-compatible LLM (Gemma 4) first when configured
-    local_url = os.getenv("LOCAL_LLM_URL", "").strip()
+    cfg = get_ai_config()
+
+    # 1. Try local OpenAI-compatible LLM (Gemma 4) first when configured ($0 spend, unaffected by cloud cap)
+    local_url = cfg["local_llm_url"]
     if local_url:
-        model = os.getenv("LOCAL_LLM_MODEL", "").strip() or DEFAULT_LOCAL_LLM_MODEL
+        model = cfg["local_llm_model"]
         headers = {"Content-Type": "application/json"}
-        local_key = os.getenv("LOCAL_LLM_API_KEY", "").strip()
+        local_key = cfg["local_llm_api_key"]
         if local_key:
             headers["Authorization"] = f"Bearer {local_key}"
         payload = {
@@ -492,21 +941,36 @@ async def extract_tasks_from_session(
             async with httpx.AsyncClient(timeout=SESSION_TIMEOUT_SECONDS) as client:
                 resp = await client.post(local_url, headers=headers, json=payload)
             if resp.status_code == 200:
-                choices = (resp.json().get("choices") or [])
+                choices = resp.json().get("choices") or []
                 if choices:
                     content = (choices[0].get("message") or {}).get("content") or ""
+                    _record_ai_spend(0, 0, 0.0)
                     return _parse_session_actions(content, valid_msg_ids, valid_task_ids)
             logging.warning(f"Local LLM ({model}) session call returned HTTP {resp.status_code}; falling back to Gemini.")
         except Exception as e:
             logging.warning(f"Local LLM ({model}) session call failed ({e}); falling back to Gemini.")
 
-    # 2. Fallback to Google Gemini
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    # 2. Fallback to Google Gemini (subject to monthly spend cap)
+    api_key = cfg["gemini_api_key"]
     if not api_key:
         logging.warning("Neither LOCAL_LLM_URL nor GEMINI_API_KEY succeeded; skipping session extraction.")
         return None
 
-    model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    ym = _current_utc_year_month()
+    cap_usd = cfg["monthly_spend_cap_usd"]
+    current_spend, alert_sent = _get_monthly_spend_status(ym)
+    if current_spend >= cap_usd:
+        logging.warning(
+            "Monthly cloud AI spend cap reached for %s ($%.4f / $%.2f); skipping Gemini session extraction.",
+            ym,
+            current_spend,
+            cap_usd,
+        )
+        if not alert_sent:
+            await _notify_spend_cap_reached(ym, current_spend, cap_usd)
+        return None
+
+    model = cfg["gemini_model"]
     url = GEMINI_API_URL.format(model=model)
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     body = {
@@ -518,6 +982,8 @@ async def extract_tasks_from_session(
             "temperature": 0,
         },
     }
+    prompt_text = f"{sys_prompt}\n{user_prompt}"
+
     try:
         async with httpx.AsyncClient(timeout=SESSION_TIMEOUT_SECONDS) as client:
             for attempt in (1, 2):
@@ -529,12 +995,15 @@ async def extract_tasks_from_session(
         if resp.status_code != 200:
             logging.error(f"Gemini {model} session extraction failed: HTTP {resp.status_code} {resp.text[:300]}")
             return None
-        candidates = resp.json().get("candidates") or []
-        if not candidates:
+        resp_payload = resp.json()
+        has_candidates, response_text = _extract_gemini_text(resp_payload)
+        in_tok, out_tok, cost_usd = _estimate_gemini_cost(resp_payload, prompt_text, response_text)
+        new_total, alert_sent = _record_ai_spend(in_tok, out_tok, cost_usd, ym)
+        if new_total >= cap_usd and not alert_sent:
+            await _notify_spend_cap_reached(ym, new_total, cap_usd)
+        if not has_candidates:
             return {"create": [], "update": []}
-        parts = (candidates[0].get("content") or {}).get("parts") or []
-        content = "".join(p.get("text", "") for p in parts).strip()
-        return _parse_session_actions(content, valid_msg_ids, valid_task_ids)
+        return _parse_session_actions(response_text, valid_msg_ids, valid_task_ids)
     except Exception as e:
         logging.error(f"Error extracting session tasks with Gemini: {e}")
         return None

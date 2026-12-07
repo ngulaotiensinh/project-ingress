@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 
+from services import ai_service
 from services.ai_service import extract_tasks, extract_tasks_from_session
 from database import Task, TelegramMessage, TaskComment, MessageAttachment
 from shared.db_utils import SessionLocal
@@ -348,9 +349,11 @@ async def ingest_message(message) -> bool:
                     comment_text = text or (f"[File: {', '.join(a.file_name for a in attachments)}]" if attachments else "")
                     if comment_text:
                         save_comment(original_msg.id, comment_text)
+                    mark_messages_processed([db_message.id])
                     return True
 
         if should_skip_extraction(text, sender_name):
+            mark_messages_processed([db_message.id])
             return True
 
         ai_input = text
@@ -359,10 +362,13 @@ async def ingest_message(message) -> bool:
             ai_input = f"{text}\n[Đính kèm file: {file_labels}]".strip()
 
         recent_ctx = get_recent_context_messages(chat_id, db_message.id) if db_message else []
+        ai_service._last_extract_status = None
         extracted_tasks = await _call_extract_tasks(ai_input, context_messages=recent_ctx)
         if extracted_tasks and db_message:
             logging.info(f"Found {len(extracted_tasks)} tasks in message {message.id}.")
             save_tasks(extracted_tasks, db_message.id)
+        if db_message and ai_service._last_extract_status in (None, "ok"):
+            mark_messages_processed([db_message.id])
         return True
 
 
@@ -489,18 +495,35 @@ def apply_session_actions(chat_id: int, session_messages, actions):
     updated = 0
     msg_by_id = {m["id"]: m for m in session_messages}
     try:
+        existing_msg_ids = (
+            {
+                row[0]
+                for row in db.query(TelegramMessage.id)
+                .filter(TelegramMessage.id.in_(list(msg_by_id.keys())))
+                .all()
+            }
+            if msg_by_id
+            else set()
+        )
         for item in actions.get("create") or []:
             src_id = item.get("source_message_id")
-            src = msg_by_id.get(src_id) or (session_messages[0] if session_messages else None)
+            src = msg_by_id.get(src_id)
+            if src is None or src["id"] not in existing_msg_ids:
+                logging.warning(
+                    "Skipping session task %r: source_message_id=%r does not match a stored message.",
+                    item.get("title"),
+                    src_id,
+                )
+                continue
             new_task = Task(
                 title=item.get("title", "No Title"),
                 description=item.get("description", ""),
                 status="PENDING",
                 assignee=item.get("assignee"),
                 due_date=item.get("due_date"),
-                message_id=src["id"] if src else None,
+                message_id=src["id"],
                 chat_id=chat_id,
-                sender=src.get("sender") if src else None,
+                sender=src.get("sender"),
             )
             db.add(new_task)
             created += 1
@@ -748,6 +771,99 @@ async def backfill_recent_messages(days=None) -> int:
 
 _handler_registered = False
 _backfill_task = None
+_recovery_task = None
+
+
+async def recover_unprocessed_messages():
+    """Recover stored non-reply group messages with ai_processed_at IS NULL via Method C (E02-REQ-05)."""
+    by_chat = {}
+    already_linked_ids = []
+    async with _ingest_lock:
+        pending_ids = {
+            mid
+            for entry in _pending_sessions.values()
+            for mid in (entry.get("msg_ids") or [])
+        }
+        db = SessionLocal()
+        try:
+            query = db.query(TelegramMessage).filter(TelegramMessage.ai_processed_at.is_(None))
+            if pending_ids:
+                query = query.filter(~TelegramMessage.id.in_(list(pending_ids)))
+            rows = (
+                query.order_by(
+                    TelegramMessage.chat_id.asc(),
+                    TelegramMessage.created_at.asc(),
+                    TelegramMessage.id.asc(),
+                )
+                .all()
+            )
+            if not rows:
+                return 0, 0
+
+            all_ids = [r.id for r in rows]
+            linked_msg_ids = {
+                row[0]
+                for row in db.query(Task.message_id)
+                .filter(Task.message_id.in_(all_ids))
+                .all()
+                if row[0] is not None
+            }
+
+            for m in rows:
+                if m.id in linked_msg_ids:
+                    already_linked_ids.append(m.id)
+                    continue
+                by_chat.setdefault(m.chat_id, []).append(
+                    {
+                        "id": m.id,
+                        "chat_id": m.chat_id,
+                        "chat_title": m.chat_title,
+                        "sender": m.sender,
+                        "content": (m.content or "").strip(),
+                        "att_names": [a.file_name for a in (m.attachments or [])],
+                        "created_at": m.created_at,
+                        "time_str": (
+                            (m.created_at + datetime.timedelta(hours=7)).strftime("%H:%M")
+                            if m.created_at
+                            else ""
+                        ),
+                    }
+                )
+        finally:
+            db.close()
+
+        if already_linked_ids:
+            mark_messages_processed(already_linked_ids)
+
+    total_created = 0
+    total_updated = 0
+    max_gap = _session_max_age_seconds()
+    max_msgs = _session_max_messages()
+
+    for chat_id, msgs in by_chat.items():
+        sessions = split_messages_into_sessions(msgs, max_gap_seconds=max_gap, max_messages=max_msgs)
+        for sess in sessions:
+            try:
+                created, updated = await process_session_messages(
+                    chat_id, sess, chat_title=sess[0].get("chat_title") or ""
+                )
+                total_created += created
+                total_updated += updated
+            except Exception as e:
+                logging.error(f"Startup recovery failed for chat {chat_id}: {e}")
+
+    if total_created or total_updated:
+        logging.info(
+            f"Startup recovery finished: +{total_created} created, ~{total_updated} updated."
+        )
+    return total_created, total_updated
+
+
+async def _run_recovery():
+    try:
+        await recover_unprocessed_messages()
+    except Exception as e:
+        logging.error(f"Startup unprocessed message recovery failed: {e}")
 
 
 def _register_handler():
@@ -760,6 +876,13 @@ def _register_handler():
 
 
 async def _run_backfill():
+    if _recovery_task is not None and not _recovery_task.done():
+        try:
+            await _recovery_task
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
     try:
         await backfill_recent_messages()
     except Exception as e:
@@ -831,10 +954,16 @@ def _ensure_heartbeat_loop():
 
 
 def _on_connected():
-    """Start listening, then read missed history in the background."""
-    global _backfill_task
+    """Start listening, then recover unprocessed messages before running missed-history backfill."""
+    global _backfill_task, _recovery_task
     _register_handler()
     _ensure_heartbeat_loop()
+    if _recovery_task is None or _recovery_task.done():
+        try:
+            asyncio.get_running_loop()
+            _recovery_task = asyncio.create_task(_run_recovery())
+        except RuntimeError:
+            pass
     if (_backfill_task is None or _backfill_task.done()) and _backfill_days() > 0:
         _backfill_task = asyncio.create_task(_run_backfill())
 
@@ -933,13 +1062,21 @@ def save_comment(message_id, content):
         db.add(new_comment)
         db.commit()
     except Exception as e:
-        print(f"Error saving comment: {e}")
+        db.rollback()
+        logging.error(f"Error saving comment: {e}")
     finally:
         db.close()
 
 def save_tasks(tasks_data, message_id):
+    if message_id is None:
+        logging.warning("Skipping save_tasks: missing valid source message_id.")
+        return
     db = SessionLocal()
     try:
+        source_msg = db.query(TelegramMessage).filter(TelegramMessage.id == message_id).first()
+        if source_msg is None:
+            logging.warning(f"Skipping save_tasks: source message_id={message_id} not found.")
+            return
         for task_item in tasks_data:
             new_task = Task(
                 title=task_item.get("title", "No Title"),
@@ -947,17 +1084,20 @@ def save_tasks(tasks_data, message_id):
                 status="PENDING",
                 assignee=task_item.get("assignee"),
                 due_date=task_item.get("due_date"),
-                message_id=message_id 
+                message_id=source_msg.id,
+                chat_id=source_msg.chat_id,
+                sender=source_msg.sender,
             )
             db.add(new_task)
         db.commit()
     except Exception as e:
-        print(f"Error saving tasks: {e}")
+        db.rollback()
+        logging.error(f"Error saving tasks: {e}")
     finally:
         db.close()
 
 async def stop_telegram_listener():
-    global telegram_state, _heartbeat_task, _backfill_task
+    global telegram_state, _heartbeat_task, _backfill_task, _recovery_task
     if _heartbeat_task and not _heartbeat_task.done():
         _heartbeat_task.cancel()
         try:
@@ -972,6 +1112,13 @@ async def stop_telegram_listener():
         except asyncio.CancelledError:
             pass
     _backfill_task = None
+    if _recovery_task and not _recovery_task.done():
+        _recovery_task.cancel()
+        try:
+            await _recovery_task
+        except asyncio.CancelledError:
+            pass
+    _recovery_task = None
     if client:
         await client.disconnect()
     telegram_state["status"] = "DISCONNECTED"

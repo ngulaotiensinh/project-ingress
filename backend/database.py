@@ -31,9 +31,25 @@ class TelegramMessage(Base):
     content = Column(Text)
     sender = Column(String)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    ai_processed_at = Column(DateTime, nullable=True, index=True)
 
     tasks = relationship("Task", back_populates="message")
     comments = relationship("TaskComment", back_populates="message")
+    attachments = relationship("MessageAttachment", back_populates="message", cascade="all, delete-orphan")
+
+
+class MessageAttachment(Base):
+    __tablename__ = "attachments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    message_id = Column(Integer, ForeignKey("messages.id"), nullable=False, index=True)
+    file_name = Column(String(512), nullable=False)
+    mime_type = Column(String(255), nullable=True)
+    file_size = Column(BigInteger, nullable=True)
+    stored_path = Column(String(1024), nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+    message = relationship("TelegramMessage", back_populates="attachments")
 
 class Task(Base):
     __tablename__ = "tasks"

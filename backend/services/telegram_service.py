@@ -3,11 +3,13 @@ from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, P
 import os
 import asyncio
 import datetime
+import inspect
 import logging
+import re
 from dotenv import load_dotenv
 
-from services.ai_service import extract_tasks
-from database import Task, TelegramMessage, TaskComment
+from services.ai_service import extract_tasks, extract_tasks_from_session
+from database import Task, TelegramMessage, TaskComment, MessageAttachment
 from shared.db_utils import SessionLocal
 
 load_dotenv()
@@ -85,6 +87,149 @@ def _is_target(chat_id, chat_username) -> bool:
     return chat_id in TARGET_GROUPS or bool(chat_username and chat_username in TARGET_GROUPS)
 
 
+def _files_dir() -> str:
+    path = os.getenv("FILES_DIR", "/app/files").strip() or "/app/files"
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _max_attachment_bytes() -> int:
+    raw = os.getenv("MAX_ATTACHMENT_MB", "25").strip()
+    try:
+        mb = max(1, int(raw))
+    except ValueError:
+        mb = 25
+    return mb * 1024 * 1024
+
+
+def _safe_filename(raw_name: str, fallback: str) -> str:
+    base = os.path.basename((raw_name or "").replace("\\", "/")).strip()
+    base = re.sub(r"[^\w.\- ()\[\]]+", "_", base)
+    base = base.strip(" .")
+    return base[:180] if base else fallback
+
+
+async def _download_and_save_attachment(message, db_message) -> list:
+    """Download Telegram document/photo media to persistent storage and record it."""
+    if not db_message:
+        return []
+    has_media = getattr(message, "document", None) is not None or getattr(message, "photo", None) is not None
+    if not has_media:
+        return []
+
+    file_obj = getattr(message, "file", None)
+    ext = (getattr(file_obj, "ext", None) or "") if file_obj else ""
+    if not ext and getattr(message, "photo", None) is not None:
+        ext = ".jpg"
+    raw_name = getattr(file_obj, "name", None) if file_obj else None
+    safe_name = _safe_filename(raw_name, f"file_{message.id}{ext}")
+    mime_type = getattr(file_obj, "mime_type", None) if file_obj else None
+    file_size = getattr(file_obj, "size", None) if file_obj else None
+
+    if file_size and file_size > _max_attachment_bytes():
+        logging.warning(
+            f"Skipping attachment '{safe_name}' ({file_size} bytes) on message {message.id}: exceeds size limit."
+        )
+        return []
+
+    files_root = _files_dir()
+    chat_folder = str(message.chat_id)
+    rel_dir = chat_folder
+    abs_dir = os.path.join(files_root, rel_dir)
+    os.makedirs(abs_dir, exist_ok=True)
+
+    disk_name = f"{message.id}_{safe_name}"
+    rel_path = f"{rel_dir}/{disk_name}"
+    abs_path = os.path.join(abs_dir, disk_name)
+
+    try:
+        saved_path = await message.download_media(file=abs_path)
+        if not saved_path or not os.path.isfile(saved_path):
+            return []
+        actual_size = os.path.getsize(saved_path)
+        # Telethon may append an extension if abs_path had none
+        rel_final = os.path.relpath(saved_path, files_root).replace("\\", "/")
+        att = save_attachment_to_db(
+            message_id=db_message.id,
+            file_name=safe_name,
+            mime_type=mime_type,
+            file_size=actual_size,
+            stored_path=rel_final,
+        )
+        return [att] if att else []
+    except Exception as e:
+        logging.error(f"Failed to download attachment for message {message.id}: {e}")
+        return []
+
+
+def save_attachment_to_db(message_id, file_name, mime_type, file_size, stored_path):
+    db = SessionLocal()
+    try:
+        att = MessageAttachment(
+            message_id=message_id,
+            file_name=file_name,
+            mime_type=mime_type,
+            file_size=file_size,
+            stored_path=stored_path,
+        )
+        db.add(att)
+        db.commit()
+        db.refresh(att)
+        return att
+    except Exception as e:
+        logging.error(f"Error saving attachment: {e}")
+        return None
+    finally:
+        db.close()
+
+
+def get_recent_context_messages(chat_id, before_message_id, limit=5):
+    """Fetch up to `limit` preceding messages in the same chat for LLM context."""
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(TelegramMessage)
+            .filter(
+                TelegramMessage.chat_id == chat_id,
+                TelegramMessage.id < before_message_id,
+            )
+            .order_by(TelegramMessage.created_at.desc(), TelegramMessage.id.desc())
+            .limit(limit)
+            .all()
+        )
+        rows.reverse()
+        return [{"sender": r.sender, "content": r.content} for r in rows if (r.content or "").strip()]
+    finally:
+        db.close()
+
+
+_ALERT_MARKERS = ("[WARNING]", "[CRITICAL]", "[PHỤC HỒI]", "[TỔNG HỢP CẢNH BÁO]")
+
+
+def should_skip_extraction(text: str, sender: str = "") -> bool:
+    """Deterministic pre-filter before calling the LLM: skip file-only drops,
+    monitoring bot alerts, and ultra-short acknowledgements."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    if stripped.startswith("[File:") and stripped.endswith("]"):
+        return True
+    if any(marker in stripped for marker in _ALERT_MARKERS):
+        return True
+    if "monitor" in (sender or "").lower():
+        return True
+    if len(stripped) <= 12 and "@" not in stripped:
+        return True
+    return False
+
+
+async def _call_extract_tasks(text: str, context_messages=None):
+    sig = inspect.signature(extract_tasks)
+    if "context_messages" in sig.parameters:
+        return await extract_tasks(text, context_messages=context_messages)
+    return await extract_tasks(text)
+
+
 # One message at a time: live messages and the backfill must not both pass the
 # "already stored?" check for the same message and extract its tasks twice.
 _ingest_lock = asyncio.Lock()
@@ -121,24 +266,370 @@ async def ingest_message(message) -> bool:
         db_message = save_message_to_db(message.id, chat_id, text, sender_name, chat_title,
                                         sent_at=getattr(message, 'date', None))
 
+        attachments = await _download_and_save_attachment(message, db_message)
+        if attachments and db_message and not text.strip():
+            file_labels = ", ".join(a.file_name for a in attachments)
+            update_message_content(db_message.id, f"[File: {file_labels}]")
+
         # A reply to a stored message becomes a comment on it, not a new task.
         if message.is_reply:
             reply_obj = await message.get_reply_message()
             if reply_obj:
                 original_msg = get_message_by_telegram_id(reply_obj.id, chat_id)
                 if original_msg:
-                    save_comment(original_msg.id, text)
+                    comment_text = text or (f"[File: {', '.join(a.file_name for a in attachments)}]" if attachments else "")
+                    if comment_text:
+                        save_comment(original_msg.id, comment_text)
                     return True
 
-        extracted_tasks = await extract_tasks(text)
+        if should_skip_extraction(text, sender_name):
+            return True
+
+        ai_input = text
+        if attachments:
+            file_labels = ", ".join(a.file_name for a in attachments)
+            ai_input = f"{text}\n[Đính kèm file: {file_labels}]".strip()
+
+        recent_ctx = get_recent_context_messages(chat_id, db_message.id) if db_message else []
+        extracted_tasks = await _call_extract_tasks(ai_input, context_messages=recent_ctx)
         if extracted_tasks and db_message:
             logging.info(f"Found {len(extracted_tasks)} tasks in message {message.id}.")
             save_tasks(extracted_tasks, db_message.id)
         return True
 
 
+def update_message_content(message_id: int, content: str):
+    db = SessionLocal()
+    try:
+        msg = db.query(TelegramMessage).filter(TelegramMessage.id == message_id).first()
+        if msg:
+            msg.content = content
+            db.commit()
+    finally:
+        db.close()
+
+
 async def handle_new_message(event):
-    await ingest_message(event.message)
+    """Live Telegram message handler: persist immediately, then consolidate by
+    conversation session (debounce 3 min idle, max 15 min / 15 msgs)."""
+    await ingest_message_buffered(event.message)
+
+
+# --- Conversation-session batching & task upsert (Method C) ---
+
+def _session_idle_seconds() -> int:
+    try:
+        return max(5, int(os.getenv("SESSION_IDLE_SECONDS", "180")))
+    except ValueError:
+        return 180
+
+
+def _session_max_age_seconds() -> int:
+    try:
+        return max(60, int(os.getenv("SESSION_MAX_AGE_SECONDS", "900")))
+    except ValueError:
+        return 900
+
+
+def _session_max_messages() -> int:
+    try:
+        return max(1, int(os.getenv("SESSION_MAX_MESSAGES", "15")))
+    except ValueError:
+        return 15
+
+
+_pending_sessions = {}  # chat_id -> {"msg_ids": [int], "first_at": float, "timer": asyncio.Task | None}
+
+
+def split_messages_into_sessions(messages, max_gap_seconds=900, max_messages=15):
+    """Split a chronological list of message dicts (same chat) into conversation sessions."""
+    sessions = []
+    current = []
+    prev_time = None
+
+    for msg in messages:
+        msg_time = msg.get("created_at")
+        gap_exceeded = (
+            prev_time is not None
+            and msg_time is not None
+            and (msg_time - prev_time).total_seconds() > max_gap_seconds
+        )
+        if current and (gap_exceeded or len(current) >= max_messages):
+            sessions.append(current)
+            current = []
+        current.append(msg)
+        prev_time = msg_time
+
+    if current:
+        sessions.append(current)
+    return sessions
+
+
+def get_open_tasks_for_chat(chat_id: int, limit: int = 25):
+    """Return recent PENDING tasks for a chat so the LLM can update instead of duplicating."""
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(Task)
+            .outerjoin(TelegramMessage, Task.message_id == TelegramMessage.id)
+            .filter(
+                Task.status != "DONE",
+                (TelegramMessage.chat_id == chat_id) | (Task.chat_id == chat_id),
+            )
+            .order_by(Task.created_at.desc(), Task.id.desc())
+            .limit(limit)
+            .all()
+        )
+        return [
+            {
+                "id": t.id,
+                "title": t.title,
+                "description": t.description,
+                "assignee": t.assignee,
+                "due_date": t.due_date,
+            }
+            for t in rows
+        ]
+    finally:
+        db.close()
+
+
+def mark_messages_processed(message_ids):
+    if not message_ids:
+        return
+    db = SessionLocal()
+    try:
+        now = datetime.datetime.utcnow()
+        (
+            db.query(TelegramMessage)
+            .filter(TelegramMessage.id.in_(list(message_ids)))
+            .update({TelegramMessage.ai_processed_at: now}, synchronize_session=False)
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+def apply_session_actions(chat_id: int, session_messages, actions):
+    """Persist 'create' and 'update' actions from a conversation session, then mark processed."""
+    db = SessionLocal()
+    created = 0
+    updated = 0
+    msg_by_id = {m["id"]: m for m in session_messages}
+    try:
+        for item in actions.get("create") or []:
+            src_id = item.get("source_message_id")
+            src = msg_by_id.get(src_id) or (session_messages[0] if session_messages else None)
+            new_task = Task(
+                title=item.get("title", "No Title"),
+                description=item.get("description", ""),
+                status="PENDING",
+                assignee=item.get("assignee"),
+                due_date=item.get("due_date"),
+                message_id=src["id"] if src else None,
+                chat_id=chat_id,
+                sender=src.get("sender") if src else None,
+            )
+            db.add(new_task)
+            created += 1
+
+        for upd in actions.get("update") or []:
+            task = (
+                db.query(Task)
+                .outerjoin(TelegramMessage, Task.message_id == TelegramMessage.id)
+                .filter(
+                    Task.id == upd["task_id"],
+                    (TelegramMessage.chat_id == chat_id) | (Task.chat_id == chat_id),
+                )
+                .first()
+            )
+            if not task:
+                continue
+            if upd.get("title"):
+                task.title = upd["title"]
+            if upd.get("append_description"):
+                extra = upd["append_description"]
+                existing_desc = (task.description or "").strip()
+                if extra not in existing_desc:
+                    task.description = f"{existing_desc}\n- {extra}" if existing_desc else extra
+            if upd.get("assignee"):
+                task.assignee = upd["assignee"]
+            if upd.get("due_date"):
+                task.due_date = upd["due_date"]
+            if upd.get("comment"):
+                db.add(TaskComment(task_id=task.id, content=upd["comment"]))
+            updated += 1
+
+        now = datetime.datetime.utcnow()
+        msg_ids = [m["id"] for m in session_messages]
+        if msg_ids:
+            (
+                db.query(TelegramMessage)
+                .filter(TelegramMessage.id.in_(msg_ids))
+                .update({TelegramMessage.ai_processed_at: now}, synchronize_session=False)
+            )
+        db.commit()
+        return created, updated
+    except Exception as e:
+        db.rollback()
+        logging.error(f"Error applying session actions for chat {chat_id}: {e}")
+        return 0, 0
+    finally:
+        db.close()
+
+
+async def process_session_messages(chat_id: int, session_messages, chat_title: str = ""):
+    """Run session-level AI extraction & upsert on a batch of messages from one chat."""
+    if not session_messages:
+        return 0, 0
+
+    # If every single message in the session is noise/file-only/bot alert, skip the LLM
+    if all(should_skip_extraction(m.get("content", ""), m.get("sender", "")) for m in session_messages):
+        mark_messages_processed([m["id"] for m in session_messages])
+        return 0, 0
+
+    existing_tasks = get_open_tasks_for_chat(chat_id)
+    actions = await extract_tasks_from_session(
+        session_messages,
+        existing_tasks=existing_tasks,
+        chat_title=chat_title or (session_messages[0].get("chat_title") or ""),
+    )
+    if actions is None:
+        return 0, 0
+    return apply_session_actions(chat_id, session_messages, actions)
+
+
+async def flush_chat_session(chat_id: int):
+    """Flush buffered live messages for `chat_id` into one AI conversation session."""
+    entry = _pending_sessions.pop(chat_id, None)
+    if not entry:
+        return 0, 0
+    timer = entry.get("timer")
+    if timer and not timer.done() and timer is not asyncio.current_task():
+        timer.cancel()
+
+    msg_ids = entry.get("msg_ids") or []
+    if not msg_ids:
+        return 0, 0
+
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(TelegramMessage)
+            .filter(TelegramMessage.id.in_(msg_ids))
+            .order_by(TelegramMessage.created_at.asc(), TelegramMessage.id.asc())
+            .all()
+        )
+        session_messages = [
+            {
+                "id": m.id,
+                "chat_id": m.chat_id,
+                "chat_title": m.chat_title,
+                "sender": m.sender,
+                "content": (m.content or "").strip(),
+                "att_names": [a.file_name for a in (m.attachments or [])],
+                "created_at": m.created_at,
+                "time_str": ((m.created_at + datetime.timedelta(hours=7)).strftime("%H:%M") if m.created_at else ""),
+            }
+            for m in rows
+        ]
+    finally:
+        db.close()
+
+    if not session_messages:
+        return 0, 0
+
+    created, updated = await process_session_messages(
+        chat_id, session_messages, chat_title=session_messages[0].get("chat_title") or ""
+    )
+    if created or updated:
+        logging.info(
+            f"Session flushed for '{session_messages[0].get('chat_title')}' ({len(session_messages)} msgs): "
+            f"+{created} created, ~{updated} updated."
+        )
+    return created, updated
+
+
+async def _delayed_flush(chat_id: int, delay: float):
+    try:
+        await asyncio.sleep(delay)
+        await flush_chat_session(chat_id)
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        logging.error(f"Delayed session flush failed for chat {chat_id}: {e}")
+
+
+async def ingest_message_buffered(message) -> bool:
+    """Persist a live Telegram message + attachment immediately, then buffer for session AI."""
+    chat_id = message.chat_id
+    async with _ingest_lock:
+        if get_message_by_telegram_id(message.id, chat_id):
+            return False
+
+        chat = await message.get_chat()
+        chat_username = getattr(chat, "username", None)
+        if not _is_target(chat_id, chat_username):
+            return False
+        chat_title = getattr(chat, "title", None) or getattr(chat, "first_name", None) or "Private Chat"
+
+        sender = await message.get_sender()
+        sender_name = "Unknown"
+        if sender:
+            sender_name = (
+                getattr(sender, "first_name", None)
+                or getattr(sender, "username", None)
+                or getattr(sender, "title", None)
+                or "Unknown"
+            )
+
+        text = message.message or ""
+        logging.info(f"Telegram live message {message.id} from {sender_name} in '{chat_title}' ({chat_id})")
+
+        db_message = save_message_to_db(
+            message.id, chat_id, text, sender_name, chat_title, sent_at=getattr(message, "date", None)
+        )
+        attachments = await _download_and_save_attachment(message, db_message)
+        if attachments and db_message and not text.strip():
+            file_labels = ", ".join(a.file_name for a in attachments)
+            update_message_content(db_message.id, f"[File: {file_labels}]")
+
+        # Replies to known messages become comments right away (AD-4)
+        if message.is_reply:
+            reply_obj = await message.get_reply_message()
+            if reply_obj:
+                original_msg = get_message_by_telegram_id(reply_obj.id, chat_id)
+                if original_msg:
+                    comment_text = text or (
+                        f"[File: {', '.join(a.file_name for a in attachments)}]" if attachments else ""
+                    )
+                    if comment_text:
+                        save_comment(original_msg.id, comment_text)
+                    if db_message:
+                        mark_messages_processed([db_message.id])
+                    return True
+
+        if not db_message:
+            return True
+
+    # Buffer message outside the DB ingest lock and debounce flush
+    now = asyncio.get_running_loop().time()
+    entry = _pending_sessions.get(chat_id)
+    if entry is None:
+        entry = {"msg_ids": [], "first_at": now, "timer": None}
+        _pending_sessions[chat_id] = entry
+
+    entry["msg_ids"].append(db_message.id)
+    if entry["timer"] and not entry["timer"].done():
+        entry["timer"].cancel()
+
+    max_msgs = _session_max_messages()
+    max_age = _session_max_age_seconds()
+    if len(entry["msg_ids"]) >= max_msgs or (now - entry["first_at"]) >= max_age:
+        asyncio.create_task(flush_chat_session(chat_id))
+    else:
+        entry["timer"] = asyncio.create_task(_delayed_flush(chat_id, _session_idle_seconds()))
+    return True
 
 
 async def backfill_recent_messages(days=None) -> int:

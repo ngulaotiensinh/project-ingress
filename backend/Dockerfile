@@ -24,8 +24,8 @@ COPY backend/ .
 # Copy built frontend into FastAPI static directory (AD-13, E04-REQ-12)
 COPY --from=frontend-build /frontend/dist ./static
 
-# Persistent directory for Telethon session file (AD-3, E04-REQ-15)
-RUN mkdir -p /app/data
+# Persistent directories for Telethon session file and saved attachments (AD-3, E04-REQ-15)
+RUN mkdir -p /app/data /app/files
 
 EXPOSE 8000
 

@@ -28,6 +28,7 @@ def gemini(monkeypatch):
     """Queue of responses for AsyncClient.post; records each request."""
     monkeypatch.setenv("GEMINI_API_KEY", KEY)
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("LOCAL_LLM_URL", raising=False)
     monkeypatch.setattr(ai_service, "RETRY_DELAY_SECONDS", 0)
     state = {"responses": [], "requests": []}
 

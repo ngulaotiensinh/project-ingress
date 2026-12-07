@@ -29,8 +29,12 @@ services:
     environment:
       DB_URL: ${DB_URL:-postgresql://${POSTGRES_USER:-ingress}:${POSTGRES_PASSWORD:-ingress_local_pw}@db:5432/${POSTGRES_DB:-ingress}}
       TELEGRAM_SESSION_PATH: /app/data/anon
+      FILES_DIR: /app/files
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - telegram_session:/app/data
+      - telegram_files:/app/files
 
   cloudflared:
     image: cloudflare/cloudflared:2026.12.0
@@ -44,3 +48,4 @@ services:
 volumes:
   postgres_data:
   telegram_session:
+  telegram_files:

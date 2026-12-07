@@ -29,6 +29,18 @@ class CommentResponse(CommentBase):
     class Config:
         from_attributes = True
 
+class AttachmentResponse(BaseModel):
+    id: int
+    message_id: int
+    file_name: str
+    mime_type: Optional[str] = None
+    file_size: Optional[int] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 class TaskResponse(TaskBase):
     id: int
     created_at: datetime
@@ -41,9 +53,41 @@ class TaskResponse(TaskBase):
     chat_title: Optional[str]
     message_time: Optional[datetime] = None
     comments: List[CommentResponse] = []
+    attachments: List[AttachmentResponse] = []
 
     class Config:
         from_attributes = True
+
+
+class ContextMessageResponse(BaseModel):
+    id: int
+    telegram_id: Optional[int] = None
+    sender: Optional[str] = None
+    content: Optional[str] = None
+    created_at: datetime
+    is_source: bool = False
+    attachments: List[AttachmentResponse] = []
+
+
+class TaskContextResponse(BaseModel):
+    task_id: int
+    chat_id: Optional[int] = None
+    chat_title: Optional[str] = None
+    source_message_id: Optional[int] = None
+    messages: List[ContextMessageResponse] = []
+
+
+class FileItemResponse(BaseModel):
+    id: int
+    message_id: int
+    file_name: str
+    mime_type: Optional[str] = None
+    file_size: Optional[int] = None
+    created_at: datetime
+    chat_id: Optional[int] = None
+    chat_title: Optional[str] = None
+    sender: Optional[str] = None
+    message_content: Optional[str] = None
 
 
 class GroupResponse(BaseModel):

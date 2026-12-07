@@ -106,7 +106,7 @@ def test_every_api_route_requires_auth_except_health(isolated_app, monkeypatch):
 
     with TestClient(main_mod.app) as client:
         for route in api_routes:
-            path = route.path.replace("{task_id}", "1")
+            path = re.sub(r"\{[^}]+\}", "1", route.path)
             for method in route.methods - {"HEAD", "OPTIONS"}:
                 resp = client.request(method, path)
                 assert resp.status_code == 401, f"{method} {path} returned {resp.status_code}"

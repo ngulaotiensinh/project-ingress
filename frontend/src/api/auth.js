@@ -7,16 +7,18 @@ const API_BASE = import.meta.env.VITE_API_URL?.includes('/tasks')
 const isLocalHost = () =>
     window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
 
+const isLocalDev = () => Boolean(import.meta.env.DEV) && isLocalHost()
+
 // Shared axios instance for both auth and task endpoints
 export const apiClient = axios.create({
     baseURL: API_BASE,
     withCredentials: true, // Sends Cloudflare Access CF_Authorization cookie on same-origin
 })
 
-// Add X-Dev-User header only on localhost when dev_user is set
+// Add X-Dev-User header only in local dev on localhost when dev_user is set
 apiClient.interceptors.request.use((config) => {
     const devUser = localStorage.getItem('dev_user')
-    if (devUser && isLocalHost()) {
+    if (devUser && isLocalDev()) {
         config.headers['X-Dev-User'] = devUser
     }
     return config
@@ -89,7 +91,7 @@ export const getLoginUrl = () => {
 }
 
 export const canUseLocalDevLogin = () => {
-    return isLocalHost()
+    return isLocalDev()
 }
 
 export const setDevUser = (email) => {

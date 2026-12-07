@@ -4,8 +4,9 @@ Builds on the isolated app in test_e04_auth_and_hosting.py.
 """
 import importlib
 import logging
-import os
+import posixpath
 import re
+import socket
 import subprocess
 
 import pytest
@@ -30,7 +31,7 @@ def _dockerignore_rules():
         if not line or line.startswith("#"):
             continue
         negate = line.startswith("!")
-        pattern = os.path.normpath(line.lstrip("!").strip()).lstrip("/")
+        pattern = posixpath.normpath(line.lstrip("!").strip()).lstrip("/")
         rules.append((_pattern_regex(pattern), negate))
     return rules
 
@@ -266,3 +267,19 @@ def test_compose_puts_the_session_on_a_named_volume():
     assert re.search(r"TELEGRAM_SESSION_PATH:\s*/app/data/anon\b", compose)
     assert re.search(r"-\s*telegram_session:/app/data\b", compose)
     assert re.search(r"^\s{2}telegram_session:\s*$", compose, re.M)
+
+
+# --- E04-REQ-22: offline no-network guard on Windows and POSIX -------------------------
+
+
+def test_no_network_guard_allows_socketpair_and_blocks_loopback_connect():
+    left, right = socket.socketpair()
+    try:
+        assert left is not None and right is not None
+    finally:
+        left.close()
+        right.close()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        with pytest.raises(RuntimeError, match="Network access attempted in tests"):
+            sock.connect(("127.0.0.1", 5432))

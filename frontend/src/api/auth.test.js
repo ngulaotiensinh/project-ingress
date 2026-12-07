@@ -127,3 +127,57 @@ describe('expired Cloudflare Access session', () => {
         expect(browser.location.reload).not.toHaveBeenCalled()
     })
 })
+
+describe('local dev login and X-Dev-User header', () => {
+    async function loadAuth() {
+        vi.resetModules()
+        return await import('./auth.js')
+    }
+
+    async function captureRequestHeaders(apiClient) {
+        let capturedHeaders = null
+        await apiClient.get('/auth/me', {
+            adapter: async (config) => {
+                capturedHeaders = config.headers
+                return { data: {}, status: 200, statusText: 'OK', headers: {}, config }
+            },
+        })
+        return capturedHeaders
+    }
+
+    it.each(['localhost', '127.0.0.1'])(
+        'enables dev login and sends X-Dev-User on %s when DEV=true',
+        async (hostname) => {
+            vi.stubEnv('DEV', true)
+            useBrowser(hostname)
+            const { apiClient, canUseLocalDevLogin } = await loadAuth()
+
+            expect(canUseLocalDevLogin()).toBe(true)
+            const headers = await captureRequestHeaders(apiClient)
+            expect(headers['X-Dev-User']).toBe('owner@example.com')
+        }
+    )
+
+    it('disables dev login and omits X-Dev-User on production hostnames even when DEV=true', async () => {
+        vi.stubEnv('DEV', true)
+        useBrowser('ingress.example.com')
+        const { apiClient, canUseLocalDevLogin } = await loadAuth()
+
+        expect(canUseLocalDevLogin()).toBe(false)
+        const headers = await captureRequestHeaders(apiClient)
+        expect(headers['X-Dev-User']).toBeUndefined()
+    })
+
+    it.each(['localhost', '127.0.0.1', 'ingress.example.com'])(
+        'disables dev login and omits X-Dev-User on %s when DEV=false (production build)',
+        async (hostname) => {
+            vi.stubEnv('DEV', false)
+            useBrowser(hostname)
+            const { apiClient, canUseLocalDevLogin } = await loadAuth()
+
+            expect(canUseLocalDevLogin()).toBe(false)
+            const headers = await captureRequestHeaders(apiClient)
+            expect(headers['X-Dev-User']).toBeUndefined()
+        }
+    )
+})

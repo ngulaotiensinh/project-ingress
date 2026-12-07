@@ -3,7 +3,7 @@ title: 'Groups-only idempotent capture and checkpoint backfill'
 type: feature
 ticket: 1
 created: '2026-12-07'
-status: built
+status: done
 baseline_revision: '8700a19173a122798794695a5158c45f4eb86313'
 route: full
 route_source: auto

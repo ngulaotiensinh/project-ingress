@@ -3,7 +3,7 @@ title: 'Session health banner, Saved Messages alerts, and dashboard re-login'
 type: feature
 ticket: 2
 created: '2026-12-07'
-status: built
+status: done
 baseline_revision: '0a7a1c90f197a24ce88ee19c30c409df525e4547'
 route: full
 route_source: auto

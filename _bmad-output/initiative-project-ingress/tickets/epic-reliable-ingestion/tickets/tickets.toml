@@ -1,2 +1,34 @@
 # Stories of epic-reliable-ingestion, one [[entry]] per story, in build order.
-# None yet: the epic is unrefined.
+# Both stories share backend/services/telegram_service.py; story 2 triggers story 1's checkpoint backfill after dashboard re-login, so story 2 waits on story 1.
+
+[[entry]]
+id = 1
+type = "story"
+title = "Groups-only idempotent capture and checkpoint backfill"
+description = "The listener reads only Telegram groups and supergroups (never private or bot chats), enforces database-level deduplication on (chat_id, telegram_id), and backfills each group from its highest stored message on start and reconnect."
+verify = "Run backend tests: private/bot chats are ignored even when TARGET_GROUPS is empty, duplicate (chat_id, telegram_id) inserts are skipped cleanly, and restart/reconnect backfills only messages newer than each group's checkpoint oldest-first."
+covers = ["E01-REQ-01", "E01-REQ-02", "E01-REQ-03", "E01-REQ-04", "E01-REQ-05", "E01-REQ-06", "E01-REQ-07", "E01-REQ-08", "E01-REQ-09"]
+okrs = ["OKR-1"]
+invariants = ["INV-1"]
+context = ["_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md", "_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md"]
+references = ["architecture — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md (AD-4, AD-10)", "companion — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md, section Risks and decisions (5)"]
+after = ["1.2"]
+hitl = false
+risk = "high"
+refine = true
+
+[[entry]]
+id = 2
+type = "story"
+title = "Session health banner, Saved Messages alerts, and dashboard re-login"
+description = "The listener checks session health every 2 minutes, exposes its heartbeat for a 30-second-polled red dashboard banner, routes operational alerts through one Saved Messages sender, and lets an ADMIN re-login to Telegram purely from the dashboard. The owner verifies session revocation and terminal-free re-login on the live home PC."
+verify = "Revoke the Telegram session or simulate a stale heartbeat: the red banner appears on the dashboard within 5 minutes, an ADMIN requests and submits a login code from the dashboard without a terminal, and code search finds only one Telethon send function targeting Saved Messages."
+covers = ["E01-REQ-10", "E01-REQ-11", "E01-REQ-12", "E01-REQ-13", "E01-REQ-14", "E01-REQ-15", "E01-REQ-16"]
+okrs = ["OKR-4"]
+invariants = ["INV-1"]
+context = ["_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md", "_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md"]
+references = ["architecture — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md (AD-6, AD-9, AD-12)", "companion — _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md, section Risks and decisions (4, 10)"]
+after = [1, "1.1", "1.2"]
+hitl = true
+risk = "high"
+refine = true

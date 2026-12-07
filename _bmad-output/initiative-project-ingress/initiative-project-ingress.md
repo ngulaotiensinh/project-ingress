@@ -80,7 +80,7 @@ Architecture rules AD-1..AD-13 bind every epic; they live in the [spine](archite
 
 - Decision (2026-12-04): the spine update the PRD asked for (OQ-1) is settled by the merged spine; AD-2, AD-3, AD-6 amended, AD-9..AD-13 added.
 - Decision (2026-12-04): epics adopted verbatim from the PRD Epic map; build order E04, E01, E02, E03.
-- Open question: backups of PostgreSQL and the Telegram session (PRD OQ-2). Owner: the user; before E01 ships.
+- Decision (2026-12-07): PRD OQ-2 settled; the owner handles PostgreSQL and Telegram session backups outside the app.
 - Decision (2026-12-04): PRD OQ-3 settled; the app reads every group the owner is in, including groups joined later, never private or bot chats; 217 groups, 70 active, about 260 messages a day.
 - Open question: monthly OpenAI cost ceiling (PRD OQ-4). Owner: the user; before E02 ships.
 - Open question: comment author (PRD OQ-5). Owner: E03.

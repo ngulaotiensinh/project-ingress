@@ -9,6 +9,7 @@ sources: [_bmad-output/initiative-project-ingress/initiative-project-ingress.md,
 companions: [_bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/architecture-project-ingress-2026-11-05.md, _bmad-output/initiative-project-ingress/architecture-project-ingress-2026-11-05/SOLUTION-DESIGN.md]
 after: [epic-reliable-ingestion]
 refined: true
+status: done
 risk: medium
 ---
 
@@ -98,3 +99,4 @@ Reply progress inference and latest-event-wins task status (CAP-5, AD-5, AD-8, A
 - Decision (2026-12-07): owner chose to keep Local LLM + Gemini (no OpenAI SDK migration) and keep Method C session extraction while adding startup recovery for `ai_processed_at IS NULL` and Pydantic validation across both paths.
 - Decision (2026-12-07): PRD OQ-4 settled — monthly cloud AI spend cap defaults to \$10/month (`AI_MONTHLY_SPEND_CAP_USD=10.0`); local LLM calls count as \$0; hitting the cap skips cloud calls and alerts Saved Messages once per month.
 - Decision (2026-12-07): no epic PRD, UX companion, or architecture companion needed at personal stakes; sliced into two sequential stories (`after = [1]`) sharing `ai_service.py` and `telegram_service.py`.
+- Decision (2026-12-07): owner closed Epic 3 (`done`) after verifying all 14 requirements, `INV-1`, migrations `0006`/`0007`, and 155/155 offline backend tests; weekly live OKR sampling (OKR-1/2/3) deferred to post-deploy verification.

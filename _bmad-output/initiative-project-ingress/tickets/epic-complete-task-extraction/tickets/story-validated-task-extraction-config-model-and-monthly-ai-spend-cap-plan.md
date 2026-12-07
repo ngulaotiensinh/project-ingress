@@ -3,7 +3,7 @@ title: 'Validated task extraction, config model, and monthly AI spend cap'
 type: feature
 ticket: 1
 created: '2026-12-07'
-status: built
+status: done
 baseline_revision: '6364179fcb8cd5b32d0c6970e68568341e5d9040'
 route: full
 route_source: auto

@@ -3,7 +3,7 @@ title: 'Reply progress inference and latest-event-wins task status'
 type: feature
 ticket: 2
 created: '2026-12-07'
-status: built
+status: done
 baseline_revision: 'cdf4d6581cec27abfa63d80c08aac8af69f4d831'
 route: full
 route_source: auto
